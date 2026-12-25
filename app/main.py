@@ -1,3 +1,4 @@
+import hmac
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
@@ -65,6 +66,34 @@ def create_app(
     async def chat_completions(
         completion_request: ChatCompletionRequest, request: Request
     ) -> Response:
+        if not app_settings.gateway_client_api_key:
+            return JSONResponse(
+                status_code=503,
+                content=_openai_error(
+                    "Gateway authentication is not configured",
+                    "server_error",
+                    "authentication_not_configured",
+                ),
+            )
+
+        authorization = request.headers.get("authorization", "")
+        auth_parts = authorization.split(None, 1)
+        if (
+            len(auth_parts) != 2
+            or auth_parts[0].lower() != "bearer"
+            or not hmac.compare_digest(
+                auth_parts[1].encode("utf-8"),
+                app_settings.gateway_client_api_key.encode("utf-8"),
+            )
+        ):
+            return JSONResponse(
+                status_code=401,
+                content=_openai_error(
+                    "Invalid or missing API key", "authentication_error", "invalid_api_key"
+                ),
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
         payload = completion_request.model_dump(exclude_none=True)
         if not payload.get("model"):
             payload["model"] = app_settings.gateway_default_model

@@ -22,11 +22,19 @@ def settings() -> Settings:
         gateway_provider_name="test-provider",
         gateway_base_url="https://provider.test/v1",
         gateway_api_key="test-key",
+        gateway_client_api_key="test-client-key",
         gateway_default_model="test-model",
     )
 
 
-async def request_gateway(settings: Settings, handler, method: str = "POST", url: str = "/v1/chat/completions", **kwargs):
+async def request_gateway(
+    settings: Settings,
+    handler,
+    method: str = "POST",
+    url: str = "/v1/chat/completions",
+    **kwargs,
+):
+    kwargs.setdefault("headers", {"Authorization": "Bearer test-client-key"})
     app = create_app(settings, upstream_transport=httpx.MockTransport(handler))
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
@@ -59,6 +67,44 @@ async def test_non_streaming_completion_forwards_payload_and_headers(settings: S
     assert response.status_code == 200
     assert response.json() == completion
     assert response.headers["X-Tomato-Provider"] == "test-provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [{}, {"Authorization": "Bearer wrong-key"}, {"Authorization": "Basic test-client-key"}],
+)
+async def test_chat_completions_reject_missing_or_invalid_client_key(
+    settings: Settings, headers: dict[str, str]
+) -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Unauthenticated request reached the provider")
+
+    response = await request_gateway(
+        settings,
+        upstream,
+        headers=headers,
+        json={"messages": [{"role": "user", "content": "Hi"}]},
+    )
+    assert response.status_code == 401
+    assert response.headers["www-authenticate"] == "Bearer"
+    assert response.json()["error"]["code"] == "invalid_api_key"
+
+
+@pytest.mark.asyncio
+async def test_chat_completions_fail_closed_when_client_key_is_unconfigured() -> None:
+    settings = Settings(gateway_client_api_key="")
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        pytest.fail("Request reached the provider without configured gateway authentication")
+
+    response = await request_gateway(
+        settings,
+        upstream,
+        json={"messages": [{"role": "user", "content": "Hi"}]},
+    )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "authentication_not_configured"
 
 
 @pytest.mark.asyncio
@@ -122,7 +168,7 @@ async def test_official_async_openai_sdk_works_with_gateway_base_url(settings: S
         ) as http_client:
             async with AsyncOpenAI(
                 base_url="http://gateway.test/v1",
-                api_key="dev-ignored",
+                api_key="test-client-key",
                 http_client=http_client,
             ) as client:
                 result = await client.chat.completions.create(
