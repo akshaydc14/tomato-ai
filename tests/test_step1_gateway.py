@@ -7,18 +7,38 @@ Smoke test with a running gateway and configured provider:
 """
 
 import json
+from decimal import Decimal
 
 import httpx
 import pytest
 from openai import AsyncOpenAI
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.auth import ensure_legacy_team, hash_api_key, resolve_api_key
 from app.config import Settings
+from app.database import normalize_database_url
 from app.main import create_app
+from app.models import ApiKey, Base, Team
+
+
+def test_neon_database_url_uses_asyncpg_tls_and_pooler_safe_caches() -> None:
+    url, connect_args = normalize_database_url(
+        "postgresql://user:password@ep-example-pooler.neon.tech/db"
+        "?sslmode=require&channel_binding=require"
+    )
+    assert url.drivername == "postgresql+asyncpg"
+    assert url.query["prepared_statement_cache_size"] == "0"
+    assert "sslmode" not in url.query
+    assert "channel_binding" not in url.query
+    assert connect_args == {"ssl": "require", "statement_cache_size": 0}
 
 
 @pytest.fixture
-def settings() -> Settings:
+def settings(tmp_path) -> Settings:
+    database_path = (tmp_path / "gateway.db").as_posix()
     return Settings(
+        database_url=f"sqlite+aiosqlite:///{database_path}",
         gateway_provider_name="groq",
         gateway_base_url="https://provider.test/v1",
         gateway_api_key="test-key",
@@ -29,6 +49,13 @@ def settings() -> Settings:
     )
 
 
+async def prepare_test_database(settings: Settings) -> None:
+    engine = create_async_engine(settings.database_url)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    await engine.dispose()
+
+
 async def request_gateway(
     settings: Settings,
     handler,
@@ -36,6 +63,7 @@ async def request_gateway(
     url: str = "/v1/chat/completions",
     **kwargs,
 ):
+    await prepare_test_database(settings)
     kwargs.setdefault("headers", {"Authorization": "Bearer test-client-key"})
     app = create_app(settings, upstream_transport=httpx.MockTransport(handler))
     async with app.router.lifespan_context(app):
@@ -70,6 +98,22 @@ async def test_non_streaming_completion_forwards_payload_and_headers(settings: S
     assert response.json() == completion
     assert response.headers["X-Tomato-Provider"] == "groq"
 
+    engine = create_async_engine(settings.database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        legacy_context = await resolve_api_key(session_factory, "test-client-key")
+        assert legacy_context is not None
+        async with session_factory() as session:
+            legacy_team = await session.get(Team, legacy_context.team_id)
+            assert legacy_team is not None
+            assert legacy_team.slug == "legacy-default"
+            legacy_key = await session.get(ApiKey, legacy_context.api_key_id)
+            assert legacy_key is not None
+            assert legacy_key.key_hash == hash_api_key("test-client-key")
+            assert legacy_key.key_hash != "test-client-key"
+    finally:
+        await engine.dispose()
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -94,8 +138,13 @@ async def test_chat_completions_reject_missing_or_invalid_client_key(
 
 
 @pytest.mark.asyncio
-async def test_chat_completions_fail_closed_when_client_key_is_unconfigured() -> None:
-    settings = Settings(gateway_client_api_key="")
+async def test_chat_completions_reject_without_configured_legacy_key(tmp_path) -> None:
+    database_path = (tmp_path / "gateway.db").as_posix()
+    settings = Settings(
+        database_url=f"sqlite+aiosqlite:///{database_path}",
+        gateway_client_api_key="",
+        gateway_eval_enabled=False,
+    )
 
     def upstream(request: httpx.Request) -> httpx.Response:
         pytest.fail("Request reached the provider without configured gateway authentication")
@@ -105,8 +154,8 @@ async def test_chat_completions_fail_closed_when_client_key_is_unconfigured() ->
         upstream,
         json={"messages": [{"role": "user", "content": "Hi"}]},
     )
-    assert response.status_code == 503
-    assert response.json()["error"]["code"] == "authentication_not_configured"
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
 
 
 @pytest.mark.asyncio
@@ -230,6 +279,14 @@ async def test_eval_provider_registry_is_opt_in(settings: Settings) -> None:
         url="/api/eval/providers",
     )
     assert disabled.status_code == 404
+    disabled_team = await request_gateway(
+        settings,
+        lambda request: pytest.fail("Disabled eval endpoint should not call an upstream"),
+        method="POST",
+        url="/api/eval/team",
+        json={},
+    )
+    assert disabled_team.status_code == 404
 
     enabled_settings = settings.model_copy(update={"gateway_eval_enabled": True})
     enabled = await request_gateway(
@@ -240,6 +297,164 @@ async def test_eval_provider_registry_is_opt_in(settings: Settings) -> None:
     )
     assert enabled.status_code == 200
     assert enabled.json() == {"providers": ["groq", "gemini"]}
+
+
+@pytest.mark.asyncio
+async def test_eval_team_defaults_and_persists_only_hashed_api_key(settings: Settings) -> None:
+    settings = settings.model_copy(update={"gateway_eval_enabled": True})
+    response = await request_gateway(
+        settings,
+        lambda request: pytest.fail("Team creation should not call a provider"),
+        method="POST",
+        url="/api/eval/team",
+    )
+    assert response.status_code == 200
+    assert set(response.json()) == {"api_key"}
+    raw_key = response.json()["api_key"]
+    assert raw_key.startswith("tomato_")
+
+    engine = create_async_engine(settings.database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            record = await session.scalar(
+                select(ApiKey).where(ApiKey.key_hash == hash_api_key(raw_key))
+            )
+            assert record is not None
+            assert record.key_hash != raw_key
+            assert record.rpm_limit == 60
+            assert record.is_active is True
+            team = await session.get(Team, record.team_id)
+            assert team is not None
+            assert team.routing_policy == "cheapest"
+            assert team.budget_inr == Decimal("100.00")
+            assert team.token_budget == 100_000
+            assert team.blocked_topics == []
+            keys_for_team = await session.scalars(
+                select(ApiKey).where(ApiKey.team_id == team.id)
+            )
+            assert len(list(keys_for_team)) == 1
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_team_api_key_authentication_persists_across_app_lifespans(
+    settings: Settings,
+) -> None:
+    settings = settings.model_copy(update={"gateway_eval_enabled": True})
+    created = await request_gateway(
+        settings,
+        lambda request: pytest.fail("Team creation should not call a provider"),
+        method="POST",
+        url="/api/eval/team",
+        json={"rpm": 23, "budget_inr": 45, "blocked_topics": ["spam"]},
+    )
+    raw_key = created.json()["api_key"]
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["model"] == "test-model"
+        return httpx.Response(200, json={"model": "test-model", "choices": []})
+
+    completion = await request_gateway(
+        settings,
+        upstream,
+        headers={"Authorization": f"Bearer {raw_key}"},
+        json={"messages": [{"role": "user", "content": "Hi"}]},
+    )
+    assert completion.status_code == 200
+
+    engine = create_async_engine(settings.database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        context = await resolve_api_key(session_factory, raw_key)
+        assert context is not None
+        assert context.rpm_limit == 23
+        assert context.budget_inr == Decimal("45.00")
+        assert context.blocked_topics == ("spam",)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_key_rotation_deactivates_previous_key(settings: Settings) -> None:
+    await request_gateway(
+        settings,
+        lambda request: pytest.fail("Health check should not call an upstream"),
+        method="GET",
+        url="/health",
+    )
+    engine = create_async_engine(settings.database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        await ensure_legacy_team(session_factory, "rotated-client-key")
+        assert await resolve_api_key(session_factory, "test-client-key") is None
+        assert await resolve_api_key(session_factory, "rotated-client-key") is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_team_keys_are_isolated_and_inactive_keys_are_rejected(
+    settings: Settings,
+) -> None:
+    settings = settings.model_copy(update={"gateway_eval_enabled": True})
+    keys = []
+    for request_body in (
+        {"routing_policy": "cheapest", "blocked_topics": ["one"]},
+        {"routing_policy": "fastest", "blocked_topics": ["two"]},
+        {"routing_policy": "best_quality", "blocked_topics": ["three"]},
+    ):
+        created = await request_gateway(
+            settings,
+            lambda request: pytest.fail("Team creation should not call a provider"),
+            method="POST",
+            url="/api/eval/team",
+            json=request_body,
+        )
+        assert created.status_code == 200
+        keys.append(created.json()["api_key"])
+
+    engine = create_async_engine(settings.database_url)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        first = await resolve_api_key(session_factory, keys[0])
+        second = await resolve_api_key(session_factory, keys[1])
+        third = await resolve_api_key(session_factory, keys[2])
+        assert first is not None and second is not None and third is not None
+        assert first.team_id != second.team_id
+        assert second.team_id != third.team_id
+        assert first.routing_policy == "cheapest"
+        assert second.routing_policy == "fastest"
+        assert third.routing_policy == "best_quality"
+        assert first.blocked_topics == ("one",)
+        assert second.blocked_topics == ("two",)
+        assert third.blocked_topics == ("three",)
+
+        async with session_factory() as session:
+            stored_key = await session.scalar(
+                select(ApiKey).where(ApiKey.key_hash == hash_api_key(keys[0]))
+            )
+            assert stored_key is not None
+            stored_key.is_active = False
+            await session.commit()
+    finally:
+        await engine.dispose()
+
+    invalid_response = await request_gateway(
+        settings,
+        lambda request: pytest.fail("Invalid key reached a provider"),
+        headers={"Authorization": "Bearer invalid-key"},
+        json={"messages": [{"role": "user", "content": "Hi"}]},
+    )
+    inactive_response = await request_gateway(
+        settings,
+        lambda request: pytest.fail("Inactive key reached a provider"),
+        headers={"Authorization": f"Bearer {keys[0]}"},
+        json={"messages": [{"role": "user", "content": "Hi"}]},
+    )
+    assert invalid_response.status_code == 401
+    assert inactive_response.status_code == 401
 
 
 @pytest.mark.asyncio
@@ -297,6 +512,7 @@ async def test_official_async_openai_sdk_works_with_gateway_base_url(settings: S
             lambda request: httpx.Response(200, json=completion)
         ),
     )
+    await prepare_test_database(settings)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"

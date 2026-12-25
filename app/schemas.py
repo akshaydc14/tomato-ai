@@ -1,6 +1,7 @@
+from decimal import Decimal
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class OpenAIModel(BaseModel):
@@ -16,6 +17,14 @@ class ChatCompletionRequest(OpenAIModel):
     temperature: float | None = None
     max_tokens: int | None = None
     response_format: dict[str, Any] | None = None
+
+
+class EvalTeamRequest(BaseModel):
+    rpm: int = Field(default=60, ge=1)
+    budget_inr: Decimal = Field(default=Decimal("100.00"), gt=0)
+    token_budget: int = Field(default=100_000, ge=1)
+    routing_policy: Literal["cheapest", "fastest", "best_quality"] = "cheapest"
+    blocked_topics: list[str] = Field(default_factory=list)
 
 
 class ChatCompletionMessage(OpenAIModel):

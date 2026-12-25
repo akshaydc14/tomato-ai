@@ -1,14 +1,23 @@
-import hmac
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
+from uuid import uuid4
 
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from sqlalchemy.ext.asyncio import async_sessionmaker
 
+from app.auth import (
+    TeamAuthContext,
+    ensure_legacy_team,
+    generate_api_key,
+    resolve_api_key,
+)
 from app.config import Settings
+from app.database import create_database_engine
 from app.providers.base import (
+    ProviderAdapter,
     ProviderTimeoutError,
     ProviderTransportError,
     ProviderUpstreamError,
@@ -18,9 +27,35 @@ from app.providers.registry import (
     eval_provider_response,
     select_provider_route,
 )
-from app.schemas import ChatCompletionRequest
+from app.models import ApiKey, Team
+from app.schemas import ChatCompletionRequest, EvalTeamRequest
 
 logger = logging.getLogger(__name__)
+
+
+async def _authenticate_request(request: Request) -> TeamAuthContext | JSONResponse:
+    authorization = request.headers.get("authorization", "")
+    auth_parts = authorization.split(None, 1)
+    if len(auth_parts) != 2 or auth_parts[0].lower() != "bearer" or not auth_parts[1].strip():
+        return JSONResponse(
+            status_code=401,
+            content=_openai_error(
+                "Invalid or missing API key", "authentication_error", "invalid_api_key"
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    context = await resolve_api_key(request.app.state.session_factory, auth_parts[1].strip())
+    if context is None:
+        return JSONResponse(
+            status_code=401,
+            content=_openai_error(
+                "Invalid or inactive API key", "authentication_error", "invalid_api_key"
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    request.state.team_context = context
+    return context
 
 
 def _openai_error(message: str, error_type: str, code: Any = None) -> dict[str, Any]:
@@ -49,13 +84,24 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logging.basicConfig(level=app_settings.log_level.upper())
-        async with httpx.AsyncClient(
-            timeout=app_settings.gateway_timeout_seconds, transport=upstream_transport
-        ) as client:
-            app.state.providers = create_provider_registry(
-                client, app_settings, provider_override=provider
+        engine = create_database_engine(app_settings.database_url)
+        app.state.database_engine = engine
+        app.state.session_factory = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            async with engine.connect():
+                pass
+            await ensure_legacy_team(
+                app.state.session_factory, app_settings.gateway_client_api_key
             )
-            yield
+            async with httpx.AsyncClient(
+                timeout=app_settings.gateway_timeout_seconds, transport=upstream_transport
+            ) as client:
+                app.state.providers = create_provider_registry(
+                    client, app_settings, provider_override=provider
+                )
+                yield
+        finally:
+            await engine.dispose()
 
     app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
 
@@ -69,37 +115,41 @@ def create_app(
             return JSONResponse(status_code=404, content={"detail": "Not Found"})
         return JSONResponse(content=eval_provider_response())
 
+    @app.post("/api/eval/team")
+    async def eval_create_team(payload: EvalTeamRequest | None = None) -> Response:
+        if not app_settings.gateway_eval_enabled:
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
+        team_config = payload or EvalTeamRequest()
+        raw_key, key_hash = generate_api_key()
+        team = Team(
+            slug=f"eval-{uuid4().hex}",
+            routing_policy=team_config.routing_policy,
+            budget_inr=team_config.budget_inr,
+            token_budget=team_config.token_budget,
+            blocked_topics=team_config.blocked_topics,
+        )
+        async with app.state.session_factory() as session:
+            session.add(team)
+            await session.flush()
+            session.add(
+                ApiKey(
+                    team_id=team.id,
+                    key_hash=key_hash,
+                    rpm_limit=team_config.rpm,
+                    is_active=True,
+                )
+            )
+            await session.commit()
+        return JSONResponse(content={"api_key": raw_key})
+
     @app.post("/v1/chat/completions")
     async def chat_completions(
         completion_request: ChatCompletionRequest, request: Request
     ) -> Response:
-        if not app_settings.gateway_client_api_key:
-            return JSONResponse(
-                status_code=503,
-                content=_openai_error(
-                    "Gateway authentication is not configured",
-                    "server_error",
-                    "authentication_not_configured",
-                ),
-            )
-
-        authorization = request.headers.get("authorization", "")
-        auth_parts = authorization.split(None, 1)
-        if (
-            len(auth_parts) != 2
-            or auth_parts[0].lower() != "bearer"
-            or not hmac.compare_digest(
-                auth_parts[1].encode("utf-8"),
-                app_settings.gateway_client_api_key.encode("utf-8"),
-            )
-        ):
-            return JSONResponse(
-                status_code=401,
-                content=_openai_error(
-                    "Invalid or missing API key", "authentication_error", "invalid_api_key"
-                ),
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+        auth_result = await _authenticate_request(request)
+        if isinstance(auth_result, JSONResponse):
+            return auth_result
 
         payload = completion_request.model_dump(exclude_none=True)
         try:

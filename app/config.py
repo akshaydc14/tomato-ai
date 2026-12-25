@@ -2,6 +2,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
+    database_url: str = ""
     gateway_provider_name: str = "groq"
     gateway_base_url: str = "https://api.groq.com/openai/v1"
     gateway_api_key: str = ""
