@@ -27,7 +27,10 @@ def create_provider_registry(
             client, settings.gateway_base_url, settings.gateway_api_key
         ),
         GEMINI_PROVIDER: OpenAICompatProvider(
-            client, settings.gemini_base_url, settings.gemini_api_key
+            client,
+            settings.gemini_base_url,
+            settings.gemini_api_key,
+            normalize_gemini_stream=True,
         ),
     }
     if provider_override is not None:

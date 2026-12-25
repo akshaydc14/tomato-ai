@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -13,6 +14,15 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_default_model: str = "gemini-3.5-flash-lite"
     gateway_eval_enabled: bool = False
+    gateway_model_metadata_json: str = ""
+    gateway_max_retries: int = Field(default=2, ge=0)
+    gateway_retry_base_seconds: float = Field(default=0.2, ge=0)
+    gateway_retry_max_seconds: float = Field(default=2.0, ge=0)
+    gateway_request_deadline_seconds: float = Field(default=60.0, gt=0)
+    gateway_circuit_failure_threshold: int = Field(default=3, ge=1)
+    gateway_circuit_cooldown_seconds: float = Field(default=30.0, gt=0)
+    gateway_circuit_half_open_probes: int = Field(default=1, ge=1)
+    gateway_latency_ewma_alpha: float = Field(default=0.25, gt=0, le=1)
     log_level: str = "INFO"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

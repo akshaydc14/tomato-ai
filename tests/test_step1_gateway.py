@@ -20,6 +20,20 @@ from app.config import Settings
 from app.database import normalize_database_url
 from app.main import create_app
 from app.models import ApiKey, Base, Team
+from app.providers.openai_compat import _normalize_gemini_sse
+
+
+class FragmentedSSEStream(httpx.AsyncByteStream):
+    def __init__(self, content: bytes, fragment_size: int = 7) -> None:
+        self._content = content
+        self._fragment_size = fragment_size
+
+    async def __aiter__(self):
+        for offset in range(0, len(self._content), self._fragment_size):
+            yield self._content[offset : offset + self._fragment_size]
+
+    async def aclose(self) -> None:
+        return None
 
 
 def test_neon_database_url_uses_asyncpg_tls_and_pooler_safe_caches() -> None:
@@ -191,10 +205,54 @@ async def test_gemini_model_routes_to_gemini_compatible_endpoint(settings: Setti
 
 @pytest.mark.asyncio
 async def test_gemini_streaming_tool_call_uses_gemini_route(settings: Settings) -> None:
-    stream = (
-        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}\n\n'
-        "data: [DONE]\n\n"
-    )
+    stream_events = [
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "id": "call_lookup",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": "{\"q\":"},
+                                "extra_content": {
+                                    "google": {"thought_signature": "sig_lookup"}
+                                },
+                            },
+                            {
+                                "id": "call_weather",
+                                "type": "function",
+                                "function": {"name": "weather", "arguments": "{\"city\":"},
+                                "extra_content": {
+                                    "google": {"thought_signature": "sig_weather"}
+                                },
+                            },
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {
+            "choices": [
+                {
+                    "index": 0,
+                    "delta": {
+                        "tool_calls": [
+                            {"id": "call_lookup", "function": {"arguments": "\"tea\"}"}},
+                            {"id": "call_weather", "function": {"arguments": "\"Pune\"}"}},
+                        ]
+                    },
+                    "finish_reason": None,
+                }
+            ]
+        },
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+    ]
+    wire_data = "".join(
+        f"data: {json.dumps(event)}\r\n\r\n" for event in stream_events
+    ) + "data: [DONE]\r\n\r\n"
 
     def upstream(request: httpx.Request) -> httpx.Response:
         assert str(request.url) == (
@@ -203,7 +261,11 @@ async def test_gemini_streaming_tool_call_uses_gemini_route(settings: Settings) 
         payload = json.loads(request.content)
         assert payload["stream"] is True
         assert payload["tools"][0]["function"]["name"] == "lookup"
-        return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
+        return httpx.Response(
+            200,
+            stream=FragmentedSSEStream(wire_data.encode("utf-8")),
+            headers={"content-type": "text/event-stream"},
+        )
 
     response = await request_gateway(
         settings,
@@ -222,8 +284,49 @@ async def test_gemini_streaming_tool_call_uses_gemini_route(settings: Settings) 
     )
     assert response.status_code == 200
     assert response.headers["X-Tomato-Provider"] == "gemini"
-    assert '"tool_calls"' in response.text
-    assert "data: [DONE]" in response.text
+    frames = [frame for frame in response.text.split("\n\n") if frame.strip()]
+    chunks = []
+    for frame in frames:
+        if frame.startswith("data:"):
+            data = frame.removeprefix("data: ").strip()
+            chunks.append("[DONE]" if data == "[DONE]" else json.loads(data))
+    assert chunks[-1] == "[DONE]"
+    first_tool_calls = chunks[0]["choices"][0]["delta"]["tool_calls"]
+    second_tool_calls = chunks[1]["choices"][0]["delta"]["tool_calls"]
+    assert [call["index"] for call in first_tool_calls] == [0, 1]
+    assert [call["index"] for call in second_tool_calls] == [0, 1]
+    assert first_tool_calls[0]["id"] == "call_lookup"
+    assert (
+        first_tool_calls[0]["function"]["arguments"]
+        + second_tool_calls[0]["function"]["arguments"]
+        == "{\"q\":\"tea\"}"
+    )
+    assert (
+        first_tool_calls[1]["function"]["arguments"]
+        + second_tool_calls[1]["function"]["arguments"]
+        == "{\"city\":\"Pune\"}"
+    )
+    assert first_tool_calls[0]["extra_content"]["google"]["thought_signature"] == "sig_lookup"
+    assert first_tool_calls[1]["extra_content"]["google"]["thought_signature"] == "sig_weather"
+    assert chunks[2]["choices"][0]["finish_reason"] == "tool_calls"
+
+
+@pytest.mark.asyncio
+async def test_gemini_sse_emits_each_complete_event_incrementally() -> None:
+    event = {
+        "choices": [
+            {"index": 0, "delta": {"content": "partial"}, "finish_reason": None}
+        ]
+    }
+
+    async def source():
+        yield f"data: {json.dumps(event)}\n\n"
+        raise AssertionError("Normalizer read beyond the first complete event")
+
+    normalized = _normalize_gemini_sse(source())
+    first_event = await normalized.__anext__()
+    await normalized.aclose()
+    assert json.loads(first_event.removeprefix("data: ").strip()) == event
 
 
 @pytest.mark.asyncio
@@ -529,6 +632,136 @@ async def test_official_async_openai_sdk_works_with_gateway_base_url(settings: S
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "provider_name", "provider_url"),
+    [
+        ("openai/gpt-oss-120b", "groq", "https://provider.test/v1/chat/completions"),
+        (
+            "gemini-3.5-flash-lite",
+            "gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+    ],
+)
+async def test_tool_call_result_round_trip_for_each_provider(
+    settings: Settings, model: str, provider_name: str, provider_url: str
+) -> None:
+    tool_call = {
+        "id": "call_round_trip",
+        "type": "function",
+        "function": {"name": "lookup", "arguments": "{\"item\":\"tea\"}"},
+    }
+    if provider_name == "gemini":
+        tool_call["extra_content"] = {
+            "google": {"thought_signature": "preserve-this-signature"}
+        }
+    request_count = 0
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        nonlocal request_count
+        request_count += 1
+        assert str(request.url) == provider_url
+        payload = json.loads(request.content)
+        assert payload["model"] == model
+        if request_count == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-tool",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "tool_calls": [tool_call]},
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                },
+            )
+
+        assistant_message = payload["messages"][-2]
+        tool_result = payload["messages"][-1]
+        forwarded_call = assistant_message["tool_calls"][0]
+        assert forwarded_call["id"] == "call_round_trip"
+        assert forwarded_call["function"]["arguments"] == "{\"item\":\"tea\"}"
+        assert tool_result["role"] == "tool"
+        assert tool_result["tool_call_id"] == "call_round_trip"
+        if provider_name == "gemini":
+            assert (
+                forwarded_call["extra_content"]["google"]["thought_signature"]
+                == "preserve-this-signature"
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-final",
+                "object": "chat.completion",
+                "created": 2,
+                "model": model,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Tea lookup complete"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    await prepare_test_database(settings)
+    app = create_app(settings, upstream_transport=httpx.MockTransport(upstream))
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"
+        ) as client:
+            headers = {"Authorization": "Bearer test-client-key"}
+            initial = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": model,
+                    "messages": [{"role": "user", "content": "Look up tea"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "parameters": {"type": "object"},
+                            },
+                        }
+                    ],
+                },
+            )
+            assert initial.status_code == 200
+            assistant_tool_call = initial.json()["choices"][0]["message"]["tool_calls"][0]
+            final = await client.post(
+                "/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": model,
+                    "messages": [
+                        {"role": "user", "content": "Look up tea"},
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [assistant_tool_call],
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_round_trip",
+                            "content": "Tea details",
+                        },
+                    ],
+                },
+            )
+    assert final.status_code == 200
+    assert final.json()["choices"][0]["message"]["content"] == "Tea lookup complete"
+    assert request_count == 2
+
+
+@pytest.mark.asyncio
 async def test_streaming_forwards_sse_tool_call_delta_and_done(settings: Settings) -> None:
     stream = (
         'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}\n\n'
@@ -552,6 +785,7 @@ async def test_streaming_forwards_sse_tool_call_delta_and_done(settings: Setting
     assert '"tool_calls"' in response.text
     assert '"finish_reason":"tool_calls"' in response.text
     assert "data: [DONE]" in response.text
+    assert response.text == stream
 
 
 @pytest.mark.asyncio

@@ -6,9 +6,18 @@ Tomato AI is an OpenAI-compatible FastAPI gateway for Groq and Google Gemini, wi
 
 - `openai/gpt-oss-120b` routes to Groq.
 - `gemini-3.5-flash-lite` routes to Gemini.
-- An omitted, unknown, or `auto` model deterministically uses `GATEWAY_PROVIDER_NAME` and `GATEWAY_DEFAULT_MODEL`.
+- Unknown model names (including `auto`) are ordered using the authenticated team's routing policy.
+- Known models prefer their registered provider, with eligible models from the catalog available as fallbacks.
 - Both provider adapters are initialized during application startup and share the managed HTTP client.
-- Routing policies are stored per team: `cheapest` (default), `fastest`, or `best_quality`.
+- Routing policies are stored per team: `cheapest` (default), `fastest`, or `best_quality`. Optional model prices, cold-start latency, quality, and capability metadata are configured through `GATEWAY_MODEL_METADATA_JSON`.
+
+## Routing resilience
+
+The gateway retries upstream 429/5xx responses, connection failures, and timeouts with bounded exponential backoff, jitter, `Retry-After` handling, and an overall request deadline. It then falls back to the next eligible model. Per-provider in-memory circuit breakers prevent repeated calls during failures; because state is local to one process, use a shared store before deploying multiple instances or workers.
+
+Streaming validates the upstream stream before committing downstream SSE headers. If the stream fails after commitment, the gateway emits an SSE error and does not restart generation. `X-Tomato-Chaos: fail-provider=<groq|gemini>` is available only with `GATEWAY_EVAL_ENABLED=true` and simulates request-scoped failures without affecting circuit state.
+
+See [README.md](./README.md) for the complete M2 configuration reference and Render deployment variables.
 
 ## Configuration and running
 

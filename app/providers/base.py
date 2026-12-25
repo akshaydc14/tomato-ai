@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from typing import Any
+from collections.abc import Mapping
 
 
 class ProviderError(Exception):
@@ -8,9 +9,15 @@ class ProviderError(Exception):
 
 
 class ProviderUpstreamError(ProviderError):
-    def __init__(self, status_code: int, body: Any) -> None:
+    def __init__(
+        self,
+        status_code: int,
+        body: Any,
+        headers: Mapping[str, str] | None = None,
+    ) -> None:
         self.status_code = status_code
         self.body = body
+        self.headers = dict(headers or {})
         super().__init__(f"Provider returned HTTP {status_code}")
 
 
