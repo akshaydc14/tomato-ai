@@ -1,9 +1,28 @@
-# Step 1: OpenAI-Compatible Gateway
+# Tomato AI Gateway
 
-This step adds a FastAPI endpoint that forwards OpenAI-shaped chat completion requests to one configured OpenAI-compatible provider. The endpoint supports ordinary JSON responses, tool calls, and SSE streaming, while retaining the upstream error status and returning an OpenAI-style error object.
+Tomato AI is an OpenAI-compatible FastAPI gateway for Groq and Google Gemini. Both use the shared OpenAI-compatible adapter, including non-streaming chat completions, tool calls, and SSE streaming.
 
-The provider adapter is the boundary for later steps: routing, caching, policy, and telemetry can be layered around a stable completion/streaming interface without binding endpoint behavior directly to a provider SDK. The shared `httpx.AsyncClient` is created and closed by the FastAPI lifespan.
+## Provider routing
 
-Configure the provider and a separate client API key through environment variables (copy `.env.example` to `.env` and set both keys), then run `uvicorn app.main:app --reload`. Send the client key as `Authorization: Bearer <GATEWAY_CLIENT_API_KEY>` on `/v1/chat/completions`; `/health` remains unauthenticated for deployment health checks. If the client key is not configured, chat requests fail closed with HTTP 503. Run the offline checks with `pip install -e ".[test]"` followed by `pytest`.
+- `openai/gpt-oss-120b` routes to Groq.
+- `gemini-3.5-flash-lite` routes to Gemini.
+- An omitted, unknown, or `auto` model deterministically uses `GATEWAY_PROVIDER_NAME` and `GATEWAY_DEFAULT_MODEL`.
+- Both provider adapters are initialized during application startup and share the managed HTTP client.
 
-AI-assisted edits were verified with the included offline ASGI integration tests; no live provider credentials or requests are required for that test suite.
+## Configuration and running
+
+Copy `.env.example` to `.env` and configure the Groq key (`GATEWAY_API_KEY`), Gemini key (`GEMINI_API_KEY`), and separate incoming client key (`GATEWAY_CLIENT_API_KEY`). Set `GATEWAY_BASE_URL` / `GEMINI_BASE_URL` and the default model values only when overriding their documented defaults. Never commit `.env`.
+
+Run locally with `uvicorn app.main:app --reload`. Send `Authorization: Bearer <GATEWAY_CLIENT_API_KEY>` to `/v1/chat/completions`. `/health` is unauthenticated for deployment health checks. If the client key is missing, chat requests fail closed with HTTP 503.
+
+Set `GATEWAY_EVAL_ENABLED=true` to enable `GET /api/eval/providers`. When enabled, it returns:
+
+```json
+{
+  "providers": ["groq", "gemini"]
+}
+```
+
+For Render, set `GATEWAY_API_KEY`, `GEMINI_API_KEY`, and `GATEWAY_CLIENT_API_KEY` as separate secrets. Also configure `GATEWAY_PROVIDER_NAME=groq`, `GATEWAY_DEFAULT_MODEL=openai/gpt-oss-120b`, `GATEWAY_BASE_URL=https://api.groq.com/openai/v1`, `GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/`, `GEMINI_DEFAULT_MODEL=gemini-3.5-flash-lite`, `GATEWAY_TIMEOUT_SECONDS=60.0`, `GATEWAY_EVAL_ENABLED=false`, and `LOG_LEVEL=INFO` as needed.
+
+Run the offline checks with `pip install -e ".[test]"` followed by `pytest`. These tests use mocked upstreams and do not require live provider credentials.

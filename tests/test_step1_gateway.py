@@ -19,11 +19,13 @@ from app.main import create_app
 @pytest.fixture
 def settings() -> Settings:
     return Settings(
-        gateway_provider_name="test-provider",
+        gateway_provider_name="groq",
         gateway_base_url="https://provider.test/v1",
         gateway_api_key="test-key",
         gateway_client_api_key="test-client-key",
         gateway_default_model="test-model",
+        gemini_api_key="gemini-test-key",
+        gateway_eval_enabled=False,
     )
 
 
@@ -66,7 +68,7 @@ async def test_non_streaming_completion_forwards_payload_and_headers(settings: S
     )
     assert response.status_code == 200
     assert response.json() == completion
-    assert response.headers["X-Tomato-Provider"] == "test-provider"
+    assert response.headers["X-Tomato-Provider"] == "groq"
 
 
 @pytest.mark.asyncio
@@ -105,6 +107,139 @@ async def test_chat_completions_fail_closed_when_client_key_is_unconfigured() ->
     )
     assert response.status_code == 503
     assert response.json()["error"]["code"] == "authentication_not_configured"
+
+
+@pytest.mark.asyncio
+async def test_gemini_model_routes_to_gemini_compatible_endpoint(settings: Settings) -> None:
+    completion = {
+        "id": "chatcmpl-gemini",
+        "object": "chat.completion",
+        "created": 4,
+        "model": "gemini-3.5-flash-lite",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Hello"}}],
+    }
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        assert request.headers["Authorization"] == "Bearer gemini-test-key"
+        assert json.loads(request.content)["model"] == "gemini-3.5-flash-lite"
+        return httpx.Response(200, json=completion)
+
+    response = await request_gateway(
+        settings,
+        upstream,
+        json={
+            "model": "gemini-3.5-flash-lite",
+            "messages": [{"role": "user", "content": "Hi"}],
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Tomato-Provider"] == "gemini"
+    assert response.json() == completion
+
+
+@pytest.mark.asyncio
+async def test_gemini_streaming_tool_call_uses_gemini_route(settings: Settings) -> None:
+    stream = (
+        'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}\n\n'
+        "data: [DONE]\n\n"
+    )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        payload = json.loads(request.content)
+        assert payload["stream"] is True
+        assert payload["tools"][0]["function"]["name"] == "lookup"
+        return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
+
+    response = await request_gateway(
+        settings,
+        upstream,
+        json={
+            "model": "gemini-3.5-flash-lite",
+            "messages": [{"role": "user", "content": "Use lookup"}],
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "lookup", "parameters": {"type": "object"}},
+                }
+            ],
+            "stream": True,
+        },
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Tomato-Provider"] == "gemini"
+    assert '"tool_calls"' in response.text
+    assert "data: [DONE]" in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["auto", "unregistered-model"])
+async def test_unknown_and_auto_models_use_configured_default_route(
+    settings: Settings, model: str
+) -> None:
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://provider.test/v1/chat/completions"
+        assert json.loads(request.content)["model"] == "test-model"
+        return httpx.Response(200, json={"model": "test-model", "choices": []})
+
+    response = await request_gateway(
+        settings,
+        upstream,
+        json={"model": model, "messages": [{"role": "user", "content": "Hi"}]},
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Tomato-Provider"] == "groq"
+
+
+@pytest.mark.asyncio
+async def test_auto_uses_gemini_when_configured_as_default_route(settings: Settings) -> None:
+    settings = settings.model_copy(
+        update={
+            "gateway_provider_name": "gemini",
+            "gateway_default_model": "gemini-3.5-flash-lite",
+        }
+    )
+
+    def upstream(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        assert json.loads(request.content)["model"] == "gemini-3.5-flash-lite"
+        return httpx.Response(200, json={"model": "gemini-3.5-flash-lite", "choices": []})
+
+    response = await request_gateway(
+        settings,
+        upstream,
+        json={"model": "auto", "messages": [{"role": "user", "content": "Hi"}]},
+    )
+    assert response.status_code == 200
+    assert response.headers["X-Tomato-Provider"] == "gemini"
+
+
+@pytest.mark.asyncio
+async def test_eval_provider_registry_is_opt_in(settings: Settings) -> None:
+    disabled = await request_gateway(
+        settings,
+        lambda request: pytest.fail("Eval endpoint should not call an upstream"),
+        method="GET",
+        url="/api/eval/providers",
+    )
+    assert disabled.status_code == 404
+
+    enabled_settings = settings.model_copy(update={"gateway_eval_enabled": True})
+    enabled = await request_gateway(
+        enabled_settings,
+        lambda request: pytest.fail("Eval endpoint should not call an upstream"),
+        method="GET",
+        url="/api/eval/providers",
+    )
+    assert enabled.status_code == 200
+    assert enabled.json() == {"providers": ["groq", "gemini"]}
 
 
 @pytest.mark.asyncio

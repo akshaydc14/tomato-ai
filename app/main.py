@@ -9,12 +9,15 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import Settings
 from app.providers.base import (
-    ProviderAdapter,
     ProviderTimeoutError,
     ProviderTransportError,
     ProviderUpstreamError,
 )
-from app.providers.openai_compat import OpenAICompatProvider
+from app.providers.registry import (
+    create_provider_registry,
+    eval_provider_response,
+    select_provider_route,
+)
 from app.schemas import ChatCompletionRequest
 
 logger = logging.getLogger(__name__)
@@ -49,10 +52,8 @@ def create_app(
         async with httpx.AsyncClient(
             timeout=app_settings.gateway_timeout_seconds, transport=upstream_transport
         ) as client:
-            app.state.provider = provider or OpenAICompatProvider(
-                client,
-                app_settings.gateway_base_url,
-                app_settings.gateway_api_key,
+            app.state.providers = create_provider_registry(
+                client, app_settings, provider_override=provider
             )
             yield
 
@@ -61,6 +62,12 @@ def create_app(
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok", "provider": app_settings.gateway_provider_name}
+
+    @app.get("/api/eval/providers")
+    async def eval_providers() -> Response:
+        if not app_settings.gateway_eval_enabled:
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
+        return JSONResponse(content=eval_provider_response())
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
@@ -95,22 +102,29 @@ def create_app(
             )
 
         payload = completion_request.model_dump(exclude_none=True)
-        if not payload.get("model"):
-            payload["model"] = app_settings.gateway_default_model
-        if not payload.get("model"):
+        try:
+            selected_model, selected_provider_name, active_provider = select_provider_route(
+                payload.get("model"), app_settings, request.app.state.providers
+            )
+        except ValueError as exc:
+            logger.error("Gateway default provider is not registered", extra={"error": str(exc)})
+            return JSONResponse(
+                status_code=503,
+                content=_openai_error("Configured provider is unavailable", "server_error"),
+            )
+        if not selected_model:
             return JSONResponse(
                 status_code=400,
                 content=_openai_error("A model is required", "invalid_request_error"),
             )
-
-        active_provider: ProviderAdapter = request.app.state.provider
+        payload["model"] = selected_model
         if payload.get("stream"):
             try:
                 chunks = await active_provider.stream_chat_completion(payload)
             except ProviderUpstreamError as exc:
                 logger.warning(
                     "Provider rejected streaming request",
-                    extra={"provider": app_settings.gateway_provider_name, "status": exc.status_code},
+                    extra={"provider": selected_provider_name, "status": exc.status_code},
                 )
                 return JSONResponse(
                     status_code=exc.status_code, content=_normalize_upstream_error(exc.body)
@@ -132,7 +146,7 @@ def create_app(
                     "Cache-Control": "no-cache",
                     "Connection": "keep-alive",
                     "X-Accel-Buffering": "no",
-                    "X-Tomato-Provider": app_settings.gateway_provider_name,
+                    "X-Tomato-Provider": selected_provider_name,
                 },
             )
 
@@ -141,7 +155,7 @@ def create_app(
         except ProviderUpstreamError as exc:
             logger.warning(
                 "Provider rejected completion request",
-                extra={"provider": app_settings.gateway_provider_name, "status": exc.status_code},
+                extra={"provider": selected_provider_name, "status": exc.status_code},
             )
             return JSONResponse(status_code=exc.status_code, content=_normalize_upstream_error(exc.body))
         except ProviderTimeoutError:
@@ -155,7 +169,9 @@ def create_app(
                 content=_openai_error("Could not reach provider", "upstream_error"),
             )
 
-        return JSONResponse(content=result, headers={"X-Tomato-Provider": app_settings.gateway_provider_name})
+        return JSONResponse(
+            content=result, headers={"X-Tomato-Provider": selected_provider_name}
+        )
 
     return app
 
