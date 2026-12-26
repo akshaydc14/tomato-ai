@@ -63,6 +63,7 @@ def settings(tmp_path):
         gateway_usd_to_inr=Decimal("80"),
         gateway_budget_max_output_tokens=10,
         gateway_circuit_failure_threshold=20,
+        gateway_semantic_cache_enabled=False,
     )
 
 

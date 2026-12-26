@@ -128,15 +128,72 @@ configured cold-start latency and in-memory EWMA observations.
   as free. The conversion factor is operator-configured, not a live exchange-
   rate feed. Exact costs are recorded only when both input and output usage
   are reported.
-- Failed requests and cancellations release unused reservations and retain
-  attempt rows with nullable token/cost fields. Providers do not consistently
-  report usage for failed or interrupted calls, so those calls cannot be
-  reliably charged as actual spend. A database outage during reservation or
+- Failed generation requests and cancellations release unused generation
+  reservations and retain attempt rows with nullable token/cost fields.
+  Providers do not consistently report usage for failed or interrupted calls,
+  so those calls cannot be reliably charged as actual spend. A database outage during reservation or
   reconciliation returns/fails the request closed; a failed reconciliation
   can leave its reservation in place and may require operational cleanup.
 - Budget counters and usage ledgers require migration `0002_usage_accounting`.
   Existing team budgets remain the configured ceilings; prior usage before
   this migration is not backfilled.
+
+## Semantic response cache
+
+The semantic cache is enabled by default and can be disabled with
+`GATEWAY_SEMANTIC_CACHE_ENABLED=false`. On eligible requests, Tomato AI calls
+Gemini's `embedContent` API using `GEMINI_API_KEY`, searches the pgvector
+column in Neon by cosine distance, and returns a response only when similarity
+meets `GATEWAY_SEMANTIC_CACHE_THRESHOLD` (default `0.95`). Entries expire after
+`GATEWAY_SEMANTIC_CACHE_TTL_SECONDS` (default `3600`). Configure the embedding
+model and output size with `GEMINI_EMBEDDING_MODEL` and
+`GEMINI_EMBEDDING_DIMENSIONS`; changing either keeps old entries from matching.
+The Neon `vector` extension must be enabled before applying migrations.
+
+Caching is limited to single user-turn text requests, optionally preceded by
+one system message. Tool calls, multi-turn, multimodal, and requests with
+unrecognized fields bypass the cache. A hit must match the same team, model,
+routing policy, system instruction, and generation parameters. Cache hits
+retain RPM enforcement, are marked with `X-Tomato-Cache: HIT`, and omit the
+original generation's usage object because no generation provider was called.
+Misses and bypasses are marked `MISS` and `BYPASS`; cache hits do not set
+`X-Tomato-Provider`.
+
+Embedding calls are recorded in `embedding_usage_records`, separately from
+generation-provider attempts in `usage_records`; filtering `usage_records` for
+embedding model names will not find embedding rows. Each embedding ledger row is
+created before the Gemini request and then reconciled. `input_tokens` and
+`cost_inr` contain actual-token-based accounting when Gemini reports usage;
+`estimated_input_tokens` and `estimated_cost_inr` retain the conservative
+request estimate, and `usage_basis` labels it as provider-reported, estimated,
+or not attempted. When Gemini omits token usage, the estimate is charged to the
+team budget without presenting it as provider-reported usage. A request that
+was sent but fails or is cancelled is charged conservatively at the estimate
+because billing cannot be determined; a request not sent (for example, missing
+Gemini credentials) is not charged. Rows are persisted as `in_progress` before
+the request; a process interruption can leave the estimate reserved and the
+row pending until operational reconciliation. The estimate treats UTF-8 input
+bytes as a token ceiling. `GATEWAY_EMBEDDING_INPUT_PRICE_PER_MILLION_USD` and
+`GATEWAY_USD_TO_INR` determine estimated costs; this price is an operator-
+configured assumption, not a live price feed. Cache hits and misses both
+perform and account for their embedding call. Cache misses continue through
+the normal generation reservation and routing pipeline. Embedding or cache
+infrastructure failures fail open to generation, but quota/accounting failures
+remain fail-closed.
+
+Cache hit/miss counts, hit rate, similarity, and lookup latency are maintained
+in process and included in cache lookup diagnostics. The current pgvector
+lookup is an exact cosine scan without an approximate index; it may need an
+indexing/partitioning strategy as cache volume grows. Cache hooks run before
+embedding, lookup, and storage so guardrails can be inserted ahead of those
+operations.
+
+Migration `0003_semantic_cache` creates the embedding usage ledger and cache
+table; `0004_embedding_usage_estimates` adds estimate and accounting-basis
+columns. Apply pending migrations with `alembic upgrade head` after configuring
+`DATABASE_URL` and enabling pgvector in Neon. Historical rows without reported
+tokens are marked `estimated_legacy` when they were successful, but their
+original estimate amounts were not persisted and cannot be reconstructed.
 
 ## Tests
 
@@ -167,6 +224,13 @@ Configure these Render environment variables:
 | `GATEWAY_DEFAULT_MODEL` | No | Default public model ID; defaults to `openai/gpt-oss-120b`. |
 | `GEMINI_BASE_URL` | No | Gemini OpenAI-compatible endpoint. |
 | `GEMINI_DEFAULT_MODEL` | No | Gemini model ID. |
+| `GEMINI_EMBEDDING_BASE_URL` | No | Gemini REST API base URL for `embedContent`. |
+| `GEMINI_EMBEDDING_MODEL` | No | Gemini embedding model; defaults to `gemini-embedding-001`. |
+| `GEMINI_EMBEDDING_DIMENSIONS` | No | Embedding output dimensions; defaults to `768`. |
+| `GATEWAY_SEMANTIC_CACHE_ENABLED` | No | Enable semantic cache; defaults to `true`. |
+| `GATEWAY_SEMANTIC_CACHE_THRESHOLD` | No | Minimum cosine similarity; defaults to `0.95`. |
+| `GATEWAY_SEMANTIC_CACHE_TTL_SECONDS` | No | Cache entry TTL; defaults to `3600`. |
+| `GATEWAY_EMBEDDING_INPUT_PRICE_PER_MILLION_USD` | No | Configured Gemini embedding input price assumption. |
 | `GATEWAY_TIMEOUT_SECONDS` | No | Upstream HTTP timeout. |
 | `GATEWAY_EVAL_ENABLED` | No | Set `false` in production unless evaluation endpoints/chaos testing are required. |
 | `GATEWAY_MODEL_METADATA_JSON` | No | Optional JSON model catalog override. |

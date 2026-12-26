@@ -13,7 +13,12 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.model_catalog import ModelMetadata
-from app.models import TeamUsage, UsageRecord, UsageReservation
+from app.models import (
+    EmbeddingUsageRecord,
+    TeamUsage,
+    UsageRecord,
+    UsageReservation,
+)
 
 _MILLION = Decimal("1000000")
 _SSE_SEPARATOR = re.compile(r"\r\n\r\n|\n\n|\r\r")
@@ -154,6 +159,28 @@ def calculate_cost_inr(
         Decimal(totals.input_tokens) * input_price
         + Decimal(totals.output_tokens) * output_price
     ) / _MILLION * usd_to_inr
+
+
+def estimate_embedding_reservation(text: str, settings: Settings) -> UsageReservationEstimate:
+    input_tokens = max(1, len(text.encode("utf-8")))
+    cost = (
+        Decimal(input_tokens)
+        * settings.gateway_embedding_input_price_per_million_usd
+        / _MILLION
+        * settings.gateway_usd_to_inr
+    )
+    return UsageReservationEstimate(input_tokens, cost)
+
+
+def calculate_embedding_cost_inr(
+    input_tokens: int, settings: Settings
+) -> Decimal:
+    return (
+        Decimal(input_tokens)
+        * settings.gateway_embedding_input_price_per_million_usd
+        / _MILLION
+        * settings.gateway_usd_to_inr
+    )
 
 
 class UsageAccountant:
@@ -322,6 +349,117 @@ class UsageAccountant:
                     await session.delete(reservation)
         except SQLAlchemyError as exc:
             raise UsageAccountingUnavailable("Could not release usage reservation") from exc
+
+    async def record_embedding_attempt(
+        self,
+        *,
+        reservation_id: UUID,
+        request_id: UUID,
+        team_id: UUID,
+        api_key_id: UUID,
+        model: str,
+        estimate: UsageReservationEstimate,
+    ) -> None:
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    session.add(
+                        EmbeddingUsageRecord(
+                            id=reservation_id,
+                            request_id=request_id,
+                            team_id=team_id,
+                            api_key_id=api_key_id,
+                            provider="gemini",
+                            model=model,
+                            estimated_input_tokens=estimate.tokens,
+                            estimated_cost_inr=estimate.cost_inr,
+                            usage_basis="pending",
+                            status="in_progress",
+                        )
+                    )
+        except SQLAlchemyError as exc:
+            raise UsageAccountingUnavailable(
+                "Could not persist embedding attempt"
+            ) from exc
+
+    async def reconcile_embedding(
+        self,
+        *,
+        reservation_id: UUID,
+        request_id: UUID,
+        team_id: UUID,
+        api_key_id: UUID,
+        model: str,
+        input_tokens: int | None,
+        cost_inr: Decimal | None,
+        status: str,
+        attempted: bool,
+    ) -> None:
+        try:
+            async with self._session_factory() as session:
+                async with session.begin():
+                    record = await session.get(EmbeddingUsageRecord, reservation_id)
+                    reservation = await session.get(UsageReservation, reservation_id)
+                    if reservation is None:
+                        if record is not None and record.status != "in_progress":
+                            return
+                        raise UsageAccountingUnavailable(
+                            "Embedding budget reservation is missing"
+                        )
+                    if record is None:
+                        raise UsageAccountingUnavailable(
+                            "Embedding usage record is missing"
+                        )
+                    consumed_tokens = 0
+                    consumed_cost = Decimal("0")
+                    if attempted:
+                        consumed_tokens = (
+                            input_tokens
+                            if input_tokens is not None
+                            else reservation.reserved_tokens
+                        )
+                        consumed_cost = (
+                            cost_inr if cost_inr is not None else reservation.reserved_inr
+                        )
+                    record.request_id = request_id
+                    record.team_id = team_id
+                    record.api_key_id = api_key_id
+                    record.provider = "gemini"
+                    record.model = model
+                    record.input_tokens = input_tokens if attempted else None
+                    record.cost_inr = cost_inr if attempted else None
+                    record.estimated_input_tokens = (
+                        reservation.reserved_tokens if attempted else None
+                    )
+                    record.estimated_cost_inr = (
+                        reservation.reserved_inr if attempted else None
+                    )
+                    record.usage_basis = (
+                        "provider_reported"
+                        if attempted and input_tokens is not None
+                        else "estimated"
+                        if attempted
+                        else "not_attempted"
+                    )
+                    record.status = status
+                    await session.execute(
+                        update(TeamUsage)
+                        .where(TeamUsage.team_id == team_id)
+                        .values(
+                            used_tokens=TeamUsage.used_tokens + consumed_tokens,
+                            reserved_tokens=TeamUsage.reserved_tokens
+                            - reservation.reserved_tokens,
+                            spent_inr=TeamUsage.spent_inr + consumed_cost,
+                            reserved_inr=TeamUsage.reserved_inr - reservation.reserved_inr,
+                        )
+                    )
+                    await session.delete(reservation)
+        except UsageAccountingUnavailable:
+            raise
+        except SQLAlchemyError as exc:
+            raise UsageAccountingUnavailable(
+                "Could not reconcile embedding usage"
+            ) from exc
 
     @staticmethod
     async def _ensure_team_usage(session: AsyncSession, team_id: UUID) -> None:

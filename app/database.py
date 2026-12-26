@@ -47,4 +47,5 @@ def create_database_engine(
         )
     if pool_options:
         options.update(pool_options)
+    # SQLAlchemy's Vector type binds text; an asyncpg binary codec rejects that value.
     return create_async_engine(url, connect_args=connect_args, **options)

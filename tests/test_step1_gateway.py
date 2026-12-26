@@ -84,6 +84,7 @@ def settings(tmp_path) -> Settings:
         ),
         gemini_api_key="gemini-test-key",
         gateway_eval_enabled=False,
+        gateway_semantic_cache_enabled=False,
     )
 
 

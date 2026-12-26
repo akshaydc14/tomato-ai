@@ -383,6 +383,7 @@ async def test_eval_chaos_is_request_scoped_and_falls_back(
         gateway_default_model="groq-model",
         gemini_api_key="test-gemini-key",
         gateway_eval_enabled=True,
+        gateway_semantic_cache_enabled=False,
         gateway_max_retries=1,
         gateway_model_metadata_json=json.dumps(MODEL_METADATA),
     )

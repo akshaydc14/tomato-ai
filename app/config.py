@@ -17,6 +17,15 @@ class Settings(BaseSettings):
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
     gemini_api_key: str = ""
     gemini_default_model: str = "gemini-3.5-flash-lite"
+    gemini_embedding_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
+    gemini_embedding_model: str = "gemini-embedding-001"
+    gemini_embedding_dimensions: int = Field(default=768, ge=1, le=3072)
+    gateway_embedding_input_price_per_million_usd: Decimal = Field(
+        default=Decimal("0.15"), ge=0
+    )
+    gateway_semantic_cache_enabled: bool = True
+    gateway_semantic_cache_threshold: float = Field(default=0.95, ge=-1, le=1)
+    gateway_semantic_cache_ttl_seconds: int = Field(default=3600, ge=1)
     gateway_eval_enabled: bool = False
     gateway_model_metadata_json: str = ""
     gateway_max_retries: int = Field(default=2, ge=0)
