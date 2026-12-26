@@ -15,14 +15,15 @@ class ChatCompletionRequest(OpenAIModel):
     tools: list[dict[str, Any]] | None = None
     tool_choice: str | dict[str, Any] | None = None
     temperature: float | None = None
-    max_tokens: int | None = None
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     response_format: dict[str, Any] | None = None
 
 
 class EvalTeamRequest(BaseModel):
     rpm: int = Field(default=60, ge=1)
-    budget_inr: Decimal = Field(default=Decimal("100.00"), gt=0)
-    token_budget: int = Field(default=100_000, ge=1)
+    budget_inr: Decimal = Field(default=Decimal("100.00"), ge=0)
+    token_budget: int = Field(default=100_000, ge=0)
     routing_policy: Literal["cheapest", "fastest", "best_quality"] = "cheapest"
     blocked_topics: list[str] = Field(default_factory=list)
 

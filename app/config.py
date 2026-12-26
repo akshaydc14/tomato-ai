@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -8,6 +10,8 @@ class Settings(BaseSettings):
     gateway_base_url: str = "https://api.groq.com/openai/v1"
     gateway_api_key: str = ""
     gateway_client_api_key: str = ""
+    upstash_redis_rest_url: str = ""
+    upstash_redis_rest_token: str = ""
     gateway_default_model: str = "openai/gpt-oss-120b"
     gateway_timeout_seconds: float = 60.0
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -23,6 +27,8 @@ class Settings(BaseSettings):
     gateway_circuit_cooldown_seconds: float = Field(default=30.0, gt=0)
     gateway_circuit_half_open_probes: int = Field(default=1, ge=1)
     gateway_latency_ewma_alpha: float = Field(default=0.25, gt=0, le=1)
+    gateway_usd_to_inr: Decimal = Field(default=Decimal("83.00"), gt=0)
+    gateway_budget_max_output_tokens: int = Field(default=4096, ge=1)
     log_level: str = "INFO"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

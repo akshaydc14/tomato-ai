@@ -28,6 +28,9 @@ and bounded retry/fallback behavior.
 
 The default chat endpoint is `POST /v1/chat/completions`. Send a team key in
 `Authorization: Bearer <api_key>`. `/health` is unauthenticated.
+Configure `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` before serving
+completion requests; missing or unavailable Redis fails quota checks closed
+with HTTP 503.
 
 When `GATEWAY_EVAL_ENABLED=true`, `POST /api/eval/team` creates a persistent
 team and returns its one-time plaintext API key. The empty request uses the
@@ -92,8 +95,48 @@ configured cold-start latency and in-memory EWMA observations.
 - Diagnostics log request/team IDs, routing policy, providers attempted,
   retry/fallback details, latency, and circuit states. They do not include
   prompts or credentials.
-- Team budgets, token budgets, blocked topics, and RPM limits are persisted
-  configuration; enforcement is not part of this routing/resilience milestone.
+
+## Rate limits, budgets, and usage
+
+- RPM is enforced per API key using an atomic Upstash Redis REST Lua script.
+  The fixed window is 60 seconds. Each authenticated completion request
+  consumes one count; internal provider retries and fallbacks do not consume
+  extra RPM. Redis failures and missing Redis configuration fail closed.
+- Team token and INR budgets are enforced through atomic PostgreSQL reservations
+  in `team_usage`. `usage_reservations` tracks in-flight allowances, and
+  `usage_records` stores one row per provider attempt, including its status.
+  Reservation updates use conditional SQL updates in one transaction, so
+  concurrent requests cannot reserve the same remaining budget.
+- A request reserves a conservative token ceiling based on UTF-8 serialized
+  request size plus the requested output maximum. If `max_tokens` or
+  `max_completion_tokens` is omitted,
+  Tomato AI applies `GATEWAY_BUDGET_MAX_OUTPUT_TOKENS` (default 4096); requests
+  over this cap are rejected with HTTP 400. The reservation covers configured
+  retries and eligible fallback models, then unused allowance is released when
+  provider usage is available.
+- Both streaming and non-streaming requests persist provider-reported input,
+  output, and total token fields when returned. Streaming requests set
+  `stream_options.include_usage=true`. Missing counts stay SQL `NULL`; they are
+  never fabricated. For successful responses with missing usage, the
+  reservation is conservatively charged against the budget, while the usage
+  row continues to show unknown counts and cost.
+- INR costs use decimal arithmetic with each model's configured USD input and
+  output prices (`*_price_per_million_usd`) and `GATEWAY_USD_TO_INR`. The
+  built-in catalog prices are estimates and must be updated to match actual
+  provider pricing. Every custom eligible model needs both price fields or
+  budgeted requests fail closed with HTTP 503. Explicit zero prices are treated
+  as free. The conversion factor is operator-configured, not a live exchange-
+  rate feed. Exact costs are recorded only when both input and output usage
+  are reported.
+- Failed requests and cancellations release unused reservations and retain
+  attempt rows with nullable token/cost fields. Providers do not consistently
+  report usage for failed or interrupted calls, so those calls cannot be
+  reliably charged as actual spend. A database outage during reservation or
+  reconciliation returns/fails the request closed; a failed reconciliation
+  can leave its reservation in place and may require operational cleanup.
+- Budget counters and usage ledgers require migration `0002_usage_accounting`.
+  Existing team budgets remain the configured ceilings; prior usage before
+  this migration is not backfilled.
 
 ## Tests
 
@@ -114,6 +157,8 @@ Configure these Render environment variables:
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | Yes | Neon PostgreSQL connection URL; TLS/pooler settings are handled by the async SQLAlchemy engine. |
+| `UPSTASH_REDIS_REST_URL` | Yes | Upstash Redis REST endpoint for per-key RPM enforcement. |
+| `UPSTASH_REDIS_REST_TOKEN` | Yes | Upstash Redis REST bearer token. |
 | `GATEWAY_API_KEY` | Yes for Groq | Groq upstream API credential. |
 | `GEMINI_API_KEY` | Yes for Gemini | Gemini upstream API credential. |
 | `GATEWAY_CLIENT_API_KEY` | Yes for legacy clients | Incoming legacy client key; generated team keys are separate. |
@@ -133,6 +178,8 @@ Configure these Render environment variables:
 | `GATEWAY_CIRCUIT_COOLDOWN_SECONDS` | No | Time before an open circuit permits probes. |
 | `GATEWAY_CIRCUIT_HALF_OPEN_PROBES` | No | Maximum concurrent recovery probes. |
 | `GATEWAY_LATENCY_EWMA_ALPHA` | No | EWMA smoothing factor for fastest routing. |
+| `GATEWAY_USD_TO_INR` | No | Configured USD-to-INR conversion factor for cost accounting. |
+| `GATEWAY_BUDGET_MAX_OUTPUT_TOKENS` | No | Default output-token cap/reservation ceiling; default `4096`. |
 | `LOG_LEVEL` | No | Application log level. |
 
 Do not commit `.env` or put provider credentials in source control. Rotate any

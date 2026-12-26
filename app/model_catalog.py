@@ -26,6 +26,13 @@ class ModelMetadata(BaseModel):
     def upstream_model_id(self) -> str:
         return self.provider_model_id or self.model_id
 
+    @property
+    def has_pricing(self) -> bool:
+        return {
+            "input_price_per_million_usd",
+            "output_price_per_million_usd",
+        }.issubset(self.model_fields_set)
+
 
 def default_model_metadata() -> list[ModelMetadata]:
     return [

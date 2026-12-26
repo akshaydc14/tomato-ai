@@ -41,7 +41,23 @@ from app.routing import (
     StreamRoute,
 )
 from app.models import ApiKey, Team
+from app.rate_limiting import (
+    RateLimitUnavailable,
+    RateLimiter,
+    UpstashRateLimiter,
+)
 from app.schemas import ChatCompletionRequest, EvalTeamRequest
+from app.usage import (
+    BudgetExceeded,
+    PricingConfigurationError,
+    RequestOutputLimitExceeded,
+    StreamUsageParser,
+    UsageAccountant,
+    UsageAccountingUnavailable,
+    UsageTotals,
+    apply_output_limit,
+    estimate_reservation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -137,31 +153,111 @@ def _chaos_provider(
     return match.group(1)
 
 
+def _usage_unavailable_response(request_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=503,
+        content=_openai_error(
+            "Usage accounting service unavailable",
+            "service_unavailable",
+            "usage_accounting_unavailable",
+        ),
+        headers={"X-Request-ID": request_id},
+    )
+
+
 async def _committed_stream(
     route: StreamRoute,
     diagnostics: RoutingDiagnostics,
+    finalize_usage=None,
 ) -> AsyncIterator[str]:
     completed = False
     failed = False
+    finalized = False
+    usage_parser = StreamUsageParser()
+
+    async def finalize() -> None:
+        nonlocal finalized
+        if finalized:
+            return
+        finalized = True
+        totals = usage_parser.finish()
+        if diagnostics.final_attempt_index is not None:
+            diagnostics.attempts[diagnostics.final_attempt_index]["status"] = (
+                "succeeded" if completed else "cancelled" if not failed else "failed"
+            )
+        if finalize_usage is not None:
+            await finalize_usage(totals, completed)
+
     try:
+        usage_parser.feed(route.first_chunk)
+        if "data: [DONE]" in route.first_chunk:
+            completed = True
+            try:
+                await finalize()
+            except UsageAccountingUnavailable:
+                logger.exception("Usage accounting failed for completed stream")
+                yield sse_error(
+                    "usage_accounting_error", "Could not persist usage accounting"
+                )
+                return
         yield route.first_chunk
         async for chunk in route.iterator:
+            usage_parser.feed(chunk)
+            if "data: [DONE]" in chunk:
+                completed = True
+                try:
+                    await finalize()
+                except UsageAccountingUnavailable:
+                    logger.exception("Usage accounting failed for completed stream")
+                    yield sse_error(
+                        "usage_accounting_error", "Could not persist usage accounting"
+                    )
+                    return
             yield chunk
-        completed = True
+        if not completed:
+            completed = True
+            try:
+                await finalize()
+            except UsageAccountingUnavailable:
+                logger.exception("Usage accounting failed for completed stream")
+                yield sse_error(
+                    "usage_accounting_error", "Could not persist usage accounting"
+                )
     except ProviderTimeoutError:
         failed = True
         diagnostics.fallback_reasons.append("mid_stream_timeout")
         await route.breaker.record_failure(route.permit)
+        try:
+            await finalize()
+        except UsageAccountingUnavailable:
+            logger.exception("Usage accounting failed for timed-out stream")
+            yield sse_error(
+                "usage_accounting_error", "Could not persist usage accounting"
+            )
+            return
         yield sse_error("upstream_timeout", "Provider stream timed out")
     except ProviderTransportError:
         failed = True
         diagnostics.fallback_reasons.append("mid_stream_transport_error")
         await route.breaker.record_failure(route.permit)
+        try:
+            await finalize()
+        except UsageAccountingUnavailable:
+            logger.exception("Usage accounting failed for failed stream")
+            yield sse_error(
+                "usage_accounting_error", "Could not persist usage accounting"
+            )
+            return
         yield sse_error("upstream_error", "Provider stream failed")
     except asyncio.CancelledError:
         diagnostics.fallback_reasons.append("client_cancelled")
         raise
     finally:
+        if not finalized:
+            try:
+                await finalize()
+            except UsageAccountingUnavailable:
+                logger.exception("Usage accounting failed while finalizing stream")
         if completed:
             await route.breaker.record_success(route.permit)
         elif not failed:
@@ -178,6 +274,7 @@ def create_app(
     settings: Settings | None = None,
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     provider: ProviderAdapter | None = None,
+    rate_limiter: RateLimiter | None = None,
 ) -> FastAPI:
     app_settings = settings or Settings()
 
@@ -202,6 +299,14 @@ def create_app(
                 app.state.model_catalog = ModelCatalog.from_settings(app_settings)
                 app.state.routing_service = RoutingService(
                     app_settings, app.state.providers, app.state.model_catalog
+                )
+                app.state.rate_limiter = rate_limiter or UpstashRateLimiter(
+                    client,
+                    app_settings.upstash_redis_rest_url,
+                    app_settings.upstash_redis_rest_token,
+                )
+                app.state.usage_accountant = UsageAccountant(
+                    app.state.session_factory, app_settings
                 )
                 yield
         finally:
@@ -256,6 +361,36 @@ def create_app(
             return auth_result
 
         request_id = _request_id(request)
+        try:
+            rpm_result = await request.app.state.rate_limiter.consume(
+                auth_result.api_key_id, auth_result.rpm_limit
+            )
+        except RateLimitUnavailable:
+            logger.exception(
+                "Rate-limit infrastructure unavailable",
+                extra={"request_id": request_id, "team_id": str(auth_result.team_id)},
+            )
+            return JSONResponse(
+                status_code=503,
+                content=_openai_error(
+                    "Rate-limit service unavailable", "service_unavailable", "quota_unavailable"
+                ),
+                headers={"X-Request-ID": request_id},
+            )
+        if not rpm_result.allowed:
+            return JSONResponse(
+                status_code=429,
+                content=_openai_error(
+                    "Requests per minute limit exceeded",
+                    "rate_limit_error",
+                    "rpm_limit_exceeded",
+                ),
+                headers={
+                    "Retry-After": str(rpm_result.retry_after),
+                    "X-Request-ID": request_id,
+                },
+            )
+
         diagnostics = RoutingDiagnostics(
             request_id=request_id,
             team_id=str(auth_result.team_id),
@@ -271,6 +406,68 @@ def create_app(
 
         payload = completion_request.model_dump(exclude_none=True)
         try:
+            apply_output_limit(payload, app_settings)
+        except RequestOutputLimitExceeded:
+            return JSONResponse(
+                status_code=400,
+                content=_openai_error(
+                    "Output token limit must be positive and cannot exceed the configured budget reservation limit",
+                    "invalid_request_error",
+                    "max_tokens_too_large",
+                ),
+                headers={"X-Request-ID": request_id},
+            )
+
+        if payload.get("stream"):
+            stream_options = payload.get("stream_options")
+            stream_options = dict(stream_options) if isinstance(stream_options, dict) else {}
+            stream_options["include_usage"] = True
+            payload["stream_options"] = stream_options
+
+        reservation_id = uuid4()
+        reservation_created = False
+        reservation_owned_by_stream = False
+
+        async def record_failed_request() -> JSONResponse | None:
+            nonlocal reservation_created
+            if not reservation_created:
+                return None
+            reservation_created = False
+            try:
+                await request.app.state.usage_accountant.reconcile(
+                    reservation_id=reservation_id,
+                    request_id=UUID(request_id),
+                    team_id=auth_result.team_id,
+                    api_key_id=auth_result.api_key_id,
+                    attempts=diagnostics.attempts,
+                    final_attempt_index=None,
+                    totals=None,
+                    model_by_id=request.app.state.model_catalog.by_model_id,
+                    commit_usage=False,
+                )
+            except UsageAccountingUnavailable:
+                logger.exception(
+                    "Could not release failed-request budget reservation",
+                    extra={"request_id": request_id, "team_id": str(auth_result.team_id)},
+                )
+                return _usage_unavailable_response(request_id)
+            return None
+
+        try:
+            candidates = request.app.state.routing_service.candidates(
+                payload.get("model"), auth_result.routing_policy, payload
+            )
+            estimate = estimate_reservation(payload, candidates, app_settings)
+            await request.app.state.usage_accountant.reserve(
+                reservation_id,
+                UUID(request_id),
+                auth_result.team_id,
+                auth_result.token_budget,
+                auth_result.budget_inr,
+                estimate,
+            )
+            reservation_created = True
+
             if payload.get("stream"):
                 stream_route = await request.app.state.routing_service.stream(
                     payload,
@@ -278,8 +475,26 @@ def create_app(
                     diagnostics,
                     chaos_provider=chaos_provider,
                 )
+                async def finalize_stream_usage(
+                    totals: UsageTotals | None, completed: bool
+                ) -> None:
+                    await request.app.state.usage_accountant.reconcile(
+                        reservation_id=reservation_id,
+                        request_id=UUID(request_id),
+                        team_id=auth_result.team_id,
+                        api_key_id=auth_result.api_key_id,
+                        attempts=diagnostics.attempts,
+                        final_attempt_index=diagnostics.final_attempt_index,
+                        totals=totals,
+                        model_by_id=request.app.state.model_catalog.by_model_id,
+                        commit_usage=completed or totals is not None,
+                    )
+
+                reservation_owned_by_stream = True
                 return StreamingResponse(
-                    _committed_stream(stream_route, diagnostics),
+                    _committed_stream(
+                        stream_route, diagnostics, finalize_stream_usage
+                    ),
                     media_type="text/event-stream",
                     headers={
                         "Cache-Control": "no-cache",
@@ -296,6 +511,24 @@ def create_app(
                 diagnostics,
                 chaos_provider=chaos_provider,
             )
+            provider_usage = route.response.get("usage")
+            totals = (
+                UsageTotals.from_provider_usage(provider_usage)
+                if isinstance(provider_usage, dict)
+                else None
+            )
+            reservation_created = False
+            await request.app.state.usage_accountant.reconcile(
+                reservation_id=reservation_id,
+                request_id=UUID(request_id),
+                team_id=auth_result.team_id,
+                api_key_id=auth_result.api_key_id,
+                attempts=diagnostics.attempts,
+                final_attempt_index=diagnostics.final_attempt_index,
+                totals=totals,
+                model_by_id=request.app.state.model_catalog.by_model_id,
+                commit_usage=True,
+            )
             _log_diagnostics(diagnostics)
             return JSONResponse(
                 content=route.response,
@@ -304,7 +537,39 @@ def create_app(
                     "X-Request-ID": request_id,
                 },
             )
+        except asyncio.CancelledError:
+            for attempt in diagnostics.attempts:
+                if attempt.get("status") == "in_progress":
+                    attempt["status"] = "cancelled"
+            if reservation_created:
+                reservation_created = False
+                try:
+                    await asyncio.shield(
+                        request.app.state.usage_accountant.reconcile(
+                            reservation_id=reservation_id,
+                            request_id=UUID(request_id),
+                            team_id=auth_result.team_id,
+                            api_key_id=auth_result.api_key_id,
+                            attempts=diagnostics.attempts,
+                            final_attempt_index=None,
+                            totals=None,
+                            model_by_id=request.app.state.model_catalog.by_model_id,
+                            commit_usage=False,
+                        )
+                    )
+                except UsageAccountingUnavailable:
+                    logger.exception(
+                        "Could not release cancelled-request budget reservation",
+                        extra={
+                            "request_id": request_id,
+                            "team_id": str(auth_result.team_id),
+                        },
+                    )
+            raise
         except NoEligibleModelsError:
+            accounting_error = await record_failed_request()
+            if accounting_error is not None:
+                return accounting_error
             diagnostics.fallback_reasons.append("no_compatible_models")
             _log_diagnostics(diagnostics)
             return JSONResponse(
@@ -317,6 +582,9 @@ def create_app(
                 headers={"X-Request-ID": request_id},
             )
         except ProviderUpstreamError as exc:
+            accounting_error = await record_failed_request()
+            if accounting_error is not None:
+                return accounting_error
             diagnostics.fallback_reasons.append(
                 f"provider_client_error:{exc.status_code}"
             )
@@ -327,6 +595,9 @@ def create_app(
                 headers={"X-Request-ID": request_id},
             )
         except AllProvidersFailedError as exc:
+            accounting_error = await record_failed_request()
+            if accounting_error is not None:
+                return accounting_error
             diagnostics.fallback_reasons.append("all_candidates_failed")
             _log_diagnostics(diagnostics)
             if isinstance(exc.last_error, ProviderUpstreamError):
@@ -349,6 +620,40 @@ def create_app(
                 content=content,
                 headers={"X-Request-ID": request_id},
             )
+        except BudgetExceeded as exc:
+            diagnostics.fallback_reasons.append(f"{exc.budget}_budget_exhausted")
+            _log_diagnostics(diagnostics)
+            budget_name = "INR" if exc.budget == "inr" else "token"
+            return JSONResponse(
+                status_code=429,
+                content=_openai_error(
+                    f"Team {budget_name} budget exhausted",
+                    "rate_limit_error",
+                    f"{exc.budget}_budget_exhausted",
+                ),
+                headers={"X-Request-ID": request_id},
+            )
+        except PricingConfigurationError:
+            return JSONResponse(
+                status_code=503,
+                content=_openai_error(
+                    "Model pricing is not configured for every eligible provider",
+                    "service_unavailable",
+                    "model_pricing_unconfigured",
+                ),
+                headers={"X-Request-ID": request_id},
+            )
+        except UsageAccountingUnavailable:
+            logger.exception(
+                "Usage accounting infrastructure unavailable",
+                extra={"request_id": request_id, "team_id": str(auth_result.team_id)},
+            )
+            return _usage_unavailable_response(request_id)
+        finally:
+            if reservation_created and not reservation_owned_by_stream:
+                await request.app.state.usage_accountant.release(
+                    reservation_id, auth_result.team_id
+                )
 
     return app
 

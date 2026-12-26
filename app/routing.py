@@ -34,6 +34,8 @@ class RoutingDiagnostics:
     started_at: float = field(default_factory=time.monotonic)
     selected_provider: str | None = None
     attempted_providers: list[str] = field(default_factory=list)
+    attempts: list[dict[str, str]] = field(default_factory=list)
+    final_attempt_index: int | None = None
     retries: int = 0
     fallback_reasons: list[str] = field(default_factory=list)
     latency_ms: float = 0
@@ -153,9 +155,18 @@ class RoutingService:
                     diagnostics.fallback_reasons.append(f"{provider_name}:circuit_open")
                     break
 
+                diagnostics.attempts.append(
+                    {
+                        "provider": provider_name,
+                        "model": model.model_id,
+                        "status": "in_progress",
+                    }
+                )
+                attempt_index = len(diagnostics.attempts) - 1
                 chaos_failure = chaos_provider == provider_name
                 if chaos_failure:
                     await breaker.abandon(permit)
+                    diagnostics.attempts[attempt_index]["status"] = "simulated_failure"
                     error: ProviderUpstreamError | ProviderTransportError = (
                         ProviderTransportError("Chaos failure injected")
                     )
@@ -184,6 +195,8 @@ class RoutingService:
                         elapsed = time.monotonic() - started
                         self.latencies.observe(model.model_id, elapsed * 1000)
                         await breaker.record_success(permit)
+                        diagnostics.attempts[attempt_index]["status"] = "succeeded"
+                        diagnostics.final_attempt_index = attempt_index
                         diagnostics.selected_provider = provider_name
                         diagnostics.latency_ms = elapsed * 1000
                         await self._capture_circuit_state(
@@ -195,6 +208,7 @@ class RoutingService:
                 self.latencies.observe(model.model_id, elapsed * 1000)
                 diagnostics.latency_ms = elapsed * 1000
                 last_error = error
+                diagnostics.attempts[attempt_index]["status"] = "failed"
                 if isinstance(error, ProviderUpstreamError) and not _is_retryable(error):
                     await breaker.record_success(permit)
                     await self._capture_circuit_state(diagnostics, provider_name, breaker)
@@ -241,10 +255,19 @@ class RoutingService:
                     diagnostics.fallback_reasons.append(f"{provider_name}:circuit_open")
                     break
 
+                diagnostics.attempts.append(
+                    {
+                        "provider": provider_name,
+                        "model": model.model_id,
+                        "status": "in_progress",
+                    }
+                )
+                attempt_index = len(diagnostics.attempts) - 1
                 chaos_failure = chaos_provider == provider_name
                 iterator: AsyncIterator[str] | None = None
                 if chaos_failure:
                     await breaker.abandon(permit)
+                    diagnostics.attempts[attempt_index]["status"] = "simulated_failure"
                     error: ProviderUpstreamError | ProviderTransportError = (
                         ProviderTransportError("Chaos failure injected")
                     )
@@ -289,6 +312,8 @@ class RoutingService:
                         elapsed = time.monotonic() - started
                         self.latencies.observe(model.model_id, elapsed * 1000)
                         diagnostics.selected_provider = provider_name
+                        diagnostics.attempts[attempt_index]["status"] = "streaming"
+                        diagnostics.final_attempt_index = attempt_index
                         diagnostics.latency_ms = elapsed * 1000
                         await self._capture_circuit_state(
                             diagnostics, provider_name, breaker
@@ -308,6 +333,7 @@ class RoutingService:
                 self.latencies.observe(model.model_id, elapsed * 1000)
                 diagnostics.latency_ms = elapsed * 1000
                 last_error = error
+                diagnostics.attempts[attempt_index]["status"] = "failed"
                 if isinstance(error, ProviderUpstreamError) and not _is_retryable(error):
                     await breaker.record_success(permit)
                     await self._capture_circuit_state(diagnostics, provider_name, breaker)

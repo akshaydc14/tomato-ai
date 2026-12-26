@@ -32,6 +32,8 @@ uvicorn app.main:app --reload
 
 On Render, use `alembic upgrade head` as the Pre-Deploy Command and `uvicorn app.main:app --host 0.0.0.0 --port $PORT` as the Start Command. Send a team's generated API key as `Authorization: Bearer <api_key>` to `/v1/chat/completions`. `/health` remains unauthenticated. At startup, the configured `GATEWAY_CLIENT_API_KEY` is SHA-256 hashed and associated with the persistent `legacy-default` team, preserving existing clients. New keys are generated with cryptographic randomness; only their hashes are stored.
 
+Apply `alembic upgrade head` after deploying the M3 migration. Configure `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`; completion requests fail closed if Redis quota checks or PostgreSQL budget accounting are unavailable. RPM uses one atomic Redis fixed-window increment per authenticated completion request. Team budget reservations and per-attempt usage records are stored in PostgreSQL. Provider-reported usage remains nullable when missing; INR calculations use catalog USD prices and the configured `GATEWAY_USD_TO_INR` conversion factor. See [README.md](./README.md) for output-cap, reservation, pricing, and operational limitations.
+
 Set `GATEWAY_EVAL_ENABLED=true` to enable `GET /api/eval/providers`. When enabled, it returns:
 
 ```json

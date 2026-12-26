@@ -21,6 +21,7 @@ from app.database import normalize_database_url
 from app.main import create_app
 from app.models import ApiKey, Base, Team
 from app.providers.openai_compat import _normalize_gemini_sse
+from app.rate_limiting import InMemoryRateLimiter
 
 
 class FragmentedSSEStream(httpx.AsyncByteStream):
@@ -58,6 +59,29 @@ def settings(tmp_path) -> Settings:
         gateway_api_key="test-key",
         gateway_client_api_key="test-client-key",
         gateway_default_model="test-model",
+        gateway_model_metadata_json=json.dumps(
+            [
+                {
+                    "model_id": "test-model",
+                    "provider": "groq",
+                    "provider_model_id": "test-model",
+                    "input_price_per_million_usd": 0,
+                    "output_price_per_million_usd": 0,
+                },
+                {
+                    "model_id": "openai/gpt-oss-120b",
+                    "provider": "groq",
+                    "input_price_per_million_usd": 0.15,
+                    "output_price_per_million_usd": 0.6,
+                },
+                {
+                    "model_id": "gemini-3.5-flash-lite",
+                    "provider": "gemini",
+                    "input_price_per_million_usd": 0.1,
+                    "output_price_per_million_usd": 0.4,
+                },
+            ]
+        ),
         gemini_api_key="gemini-test-key",
         gateway_eval_enabled=False,
     )
@@ -79,7 +103,11 @@ async def request_gateway(
 ):
     await prepare_test_database(settings)
     kwargs.setdefault("headers", {"Authorization": "Bearer test-client-key"})
-    app = create_app(settings, upstream_transport=httpx.MockTransport(handler))
+    app = create_app(
+        settings,
+        upstream_transport=httpx.MockTransport(handler),
+        rate_limiter=InMemoryRateLimiter(),
+    )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -354,6 +382,16 @@ async def test_auto_uses_gemini_when_configured_as_default_route(settings: Setti
         update={
             "gateway_provider_name": "gemini",
             "gateway_default_model": "gemini-3.5-flash-lite",
+            "gateway_model_metadata_json": json.dumps(
+                [
+                    {
+                        "model_id": "gemini-3.5-flash-lite",
+                        "provider": "gemini",
+                        "input_price_per_million_usd": 0.1,
+                        "output_price_per_million_usd": 0.4,
+                    }
+                ]
+            ),
         }
     )
 
@@ -614,6 +652,7 @@ async def test_official_async_openai_sdk_works_with_gateway_base_url(settings: S
         upstream_transport=httpx.MockTransport(
             lambda request: httpx.Response(200, json=completion)
         ),
+        rate_limiter=InMemoryRateLimiter(),
     )
     await prepare_test_database(settings)
     async with app.router.lifespan_context(app):
@@ -711,7 +750,11 @@ async def test_tool_call_result_round_trip_for_each_provider(
         )
 
     await prepare_test_database(settings)
-    app = create_app(settings, upstream_transport=httpx.MockTransport(upstream))
+    app = create_app(
+        settings,
+        upstream_transport=httpx.MockTransport(upstream),
+        rate_limiter=InMemoryRateLimiter(),
+    )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://gateway.test"

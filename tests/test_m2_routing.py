@@ -19,6 +19,7 @@ from app.routing import (
     RoutingDiagnostics,
     RoutingService,
 )
+from app.rate_limiting import InMemoryRateLimiter
 
 
 MODEL_METADATA = [
@@ -400,7 +401,11 @@ async def test_eval_chaos_is_request_scoped_and_falls_back(
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     await engine.dispose()
-    app = create_app(settings, upstream_transport=httpx.MockTransport(handler))
+    app = create_app(
+        settings,
+        upstream_transport=httpx.MockTransport(handler),
+        rate_limiter=InMemoryRateLimiter(),
+    )
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
