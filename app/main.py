@@ -23,6 +23,12 @@ from app.auth import (
 )
 from app.config import Settings
 from app.database import create_database_engine
+from app.guardrails import (
+    GuardrailMetrics,
+    Guardrails,
+    InvalidResponseFormat,
+    StructuredOutputValidator,
+)
 from app.providers.base import (
     ProviderAdapter,
     ProviderTimeoutError,
@@ -226,6 +232,79 @@ def _usage_unavailable_response(request_id: str) -> JSONResponse:
     )
 
 
+def _record_redactions(
+    metrics: GuardrailMetrics,
+    counts: dict[str, int],
+    request_id: str,
+    team_id: UUID,
+) -> None:
+    if not any(counts.values()):
+        return
+    metrics.record_redactions(counts)
+    logger.info(
+        "PII redacted",
+        extra={
+            "request_id": request_id,
+            "team_id": str(team_id),
+            "redaction_counts": {name: count for name, count in counts.items() if count},
+        },
+    )
+
+
+def _repair_payload(payload: dict[str, Any], response: dict[str, Any]) -> dict[str, Any]:
+    repair_payload = copy.deepcopy(payload)
+    choices = response.get("choices")
+    previous_content = []
+    if isinstance(choices, list):
+        for choice in choices:
+            message = choice.get("message") if isinstance(choice, dict) else None
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, str):
+                previous_content.append(content)
+    repair_payload["messages"] = [
+        *repair_payload.get("messages", []),
+        {"role": "assistant", "content": json.dumps(previous_content)},
+        {
+            "role": "user",
+            "content": (
+                "The previous response did not satisfy the requested JSON format. "
+                "Return a corrected JSON value only."
+            ),
+        },
+    ]
+    repair_payload["stream"] = False
+    repair_payload.pop("stream_options", None)
+    return repair_payload
+
+
+def _structured_output_error(request_id: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=502,
+        content=_openai_error(
+            "The provider response could not be validated as the requested JSON format",
+            "invalid_response_error",
+            "structured_output_validation_failed",
+        ),
+        headers={"X-Request-ID": request_id},
+    )
+
+
+def _sse_has_error(chunks: list[str]) -> bool:
+    for event in re.split(r"\r\n\r\n|\n\n|\r\r", "".join(chunks)):
+        data = "\n".join(
+            line[5:].lstrip(" ")
+            for line in event.splitlines()
+            if line.startswith("data:")
+        )
+        try:
+            payload = json.loads(data)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(payload, dict) and isinstance(payload.get("error"), dict):
+            return True
+    return False
+
+
 async def _committed_stream(
     route: StreamRoute,
     diagnostics: RoutingDiagnostics,
@@ -376,6 +455,8 @@ def create_app(
                 )
                 app.state.cache_hooks = CacheHookRunner()
                 app.state.cache_metrics = CacheMetrics()
+                app.state.guardrails = Guardrails()
+                app.state.guardrail_metrics = GuardrailMetrics()
                 app.state.rate_limiter = rate_limiter or UpstashRateLimiter(
                     client,
                     app_settings.upstash_redis_rest_url,
@@ -481,6 +562,48 @@ def create_app(
             return chaos_provider
 
         payload = completion_request.model_dump(exclude_none=True)
+        guardrails = request.app.state.guardrails
+        guardrail_metrics = request.app.state.guardrail_metrics
+        try:
+            output_validator = StructuredOutputValidator.from_response_format(
+                payload.get("response_format")
+            )
+        except InvalidResponseFormat:
+            return JSONResponse(
+                status_code=400,
+                content=_openai_error(
+                    "Invalid structured response format",
+                    "invalid_request_error",
+                    "invalid_response_format",
+                ),
+                headers={"X-Request-ID": request_id},
+            )
+
+        if guardrails.contains_blocked_topic(payload, auth_result.blocked_topics):
+            guardrail_metrics.blocked_requests += 1
+            logger.info(
+                "Request blocked by team topic policy",
+                extra={
+                    "request_id": request_id,
+                    "team_id": str(auth_result.team_id),
+                },
+            )
+            return JSONResponse(
+                status_code=400,
+                content=_openai_error(
+                    "Request contains a topic blocked for this team",
+                    "invalid_request_error",
+                    "blocked_topic",
+                ),
+                headers={"X-Request-ID": request_id},
+            )
+
+        payload, request_redactions = guardrails.redact_payload(payload)
+        _record_redactions(
+            guardrail_metrics, request_redactions, request_id, auth_result.team_id
+        )
+        input_was_redacted = any(request_redactions.values())
+
         try:
             apply_output_limit(payload, app_settings)
         except RequestOutputLimitExceeded:
@@ -505,7 +628,7 @@ def create_app(
         cache_status = "BYPASS"
         cache_similarity: float | None = None
         cache_lookup_ms = 0.0
-        if app_settings.gateway_semantic_cache_enabled:
+        if app_settings.gateway_semantic_cache_enabled and not input_was_redacted:
             cache_request = request.app.state.cache_eligibility.evaluate(
                 auth_result.team_id, auth_result.routing_policy, payload
             )
@@ -547,6 +670,174 @@ def create_app(
                 )
                 return _usage_unavailable_response(request_id)
             return None
+
+        async def repair_completion(repair_payload: dict[str, Any]):
+            repair_candidates = request.app.state.routing_service.candidates(
+                repair_payload.get("model"),
+                auth_result.routing_policy,
+                repair_payload,
+            )
+            if not repair_candidates:
+                return None
+
+            repair_estimate = estimate_reservation(
+                repair_payload, repair_candidates, app_settings
+            )
+            repair_reservation_id = uuid4()
+            await request.app.state.usage_accountant.reserve(
+                repair_reservation_id,
+                UUID(request_id),
+                auth_result.team_id,
+                auth_result.token_budget,
+                auth_result.budget_inr,
+                repair_estimate,
+            )
+            repair_attempt_start = len(diagnostics.attempts)
+            repair_reserved = True
+
+            async def reconcile_repair(
+                *,
+                final_attempt_index: int | None,
+                totals: UsageTotals | None,
+                commit_usage: bool,
+            ) -> None:
+                nonlocal repair_reserved
+                attempts = diagnostics.attempts[repair_attempt_start:]
+                repair_reserved = False
+                await request.app.state.usage_accountant.reconcile(
+                    reservation_id=repair_reservation_id,
+                    request_id=UUID(request_id),
+                    team_id=auth_result.team_id,
+                    api_key_id=auth_result.api_key_id,
+                    attempts=attempts,
+                    final_attempt_index=final_attempt_index,
+                    totals=totals,
+                    model_by_id=request.app.state.model_catalog.by_model_id,
+                    commit_usage=commit_usage,
+                )
+
+            try:
+                try:
+                    repair_route = await request.app.state.routing_service.complete(
+                        repair_payload,
+                        auth_result.routing_policy,
+                        diagnostics,
+                        chaos_provider=chaos_provider,
+                    )
+                except asyncio.CancelledError:
+                    for attempt in diagnostics.attempts[repair_attempt_start:]:
+                        if attempt.get("status") == "in_progress":
+                            attempt["status"] = "cancelled"
+                    attempted = len(diagnostics.attempts) > repair_attempt_start
+                    await asyncio.shield(
+                        reconcile_repair(
+                            final_attempt_index=None,
+                            totals=None,
+                            commit_usage=attempted,
+                        )
+                    )
+                    raise
+                except (
+                    NoEligibleModelsError,
+                    ProviderUpstreamError,
+                    AllProvidersFailedError,
+                ):
+                    await reconcile_repair(
+                        final_attempt_index=None,
+                        totals=None,
+                        commit_usage=False,
+                    )
+                    return None
+
+                provider_usage = repair_route.response.get("usage")
+                totals = (
+                    UsageTotals.from_provider_usage(provider_usage)
+                    if isinstance(provider_usage, dict)
+                    else None
+                )
+                final_attempt_index = diagnostics.final_attempt_index
+                repair_final_index = (
+                    final_attempt_index - repair_attempt_start
+                    if final_attempt_index is not None
+                    and final_attempt_index >= repair_attempt_start
+                    else None
+                )
+                await reconcile_repair(
+                    final_attempt_index=repair_final_index,
+                    totals=totals,
+                    commit_usage=True,
+                )
+                return repair_route
+            finally:
+                if repair_reserved:
+                    await request.app.state.usage_accountant.release(
+                        repair_reservation_id, auth_result.team_id
+                    )
+
+        async def validate_structured_response(
+            response: dict[str, Any], provider_name: str
+        ) -> tuple[dict[str, Any] | None, str | None]:
+            if output_validator is None:
+                return response, provider_name
+
+            sanitized, redactions = guardrails.redact_response(response)
+            _record_redactions(
+                guardrail_metrics, redactions, request_id, auth_result.team_id
+            )
+            if output_validator.validate_response(sanitized):
+                return sanitized, provider_name
+
+            guardrail_metrics.validation_failures += 1
+            logger.info(
+                "Structured output validation failed",
+                extra={
+                    "request_id": request_id,
+                    "team_id": str(auth_result.team_id),
+                    "response_format_type": output_validator.response_type,
+                },
+            )
+            guardrail_metrics.repair_attempts += 1
+            logger.info(
+                "Structured output repair started",
+                extra={
+                    "request_id": request_id,
+                    "team_id": str(auth_result.team_id),
+                },
+            )
+            repair_route = await repair_completion(_repair_payload(payload, sanitized))
+            if repair_route is None:
+                return None, None
+
+            repaired_response, repaired_redactions = guardrails.redact_response(
+                repair_route.response
+            )
+            _record_redactions(
+                guardrail_metrics,
+                repaired_redactions,
+                request_id,
+                auth_result.team_id,
+            )
+            if not output_validator.validate_response(repaired_response):
+                guardrail_metrics.validation_failures += 1
+                logger.info(
+                    "Structured output repair failed validation",
+                    extra={
+                        "request_id": request_id,
+                        "team_id": str(auth_result.team_id),
+                        "response_format_type": output_validator.response_type,
+                    },
+                )
+                return None, None
+
+            guardrail_metrics.repair_successes += 1
+            logger.info(
+                "Structured output repair succeeded",
+                extra={
+                    "request_id": request_id,
+                    "team_id": str(auth_result.team_id),
+                },
+            )
+            return repaired_response, repair_route.provider_name
 
         try:
             if cache_request is not None:
@@ -650,11 +941,40 @@ def create_app(
                                     time.monotonic() - started_lookup
                                 ) * 1000
                                 cache_similarity = cache_result.similarity
-                                cache_status = (
-                                    "HIT" if cache_result.response is not None else "MISS"
-                                )
+                                cache_hit_response = cache_result.response
+                                if cache_hit_response is not None:
+                                    cache_hit_response, output_redactions = (
+                                        guardrails.redact_response(cache_hit_response)
+                                    )
+                                    _record_redactions(
+                                        guardrail_metrics,
+                                        output_redactions,
+                                        request_id,
+                                        auth_result.team_id,
+                                    )
+                                    if (
+                                        not _cacheable_completion_response(cache_hit_response)
+                                        or (
+                                            output_validator is not None
+                                            and not output_validator.validate_response(
+                                                cache_hit_response
+                                            )
+                                        )
+                                    ):
+                                        if output_validator is not None:
+                                            guardrail_metrics.validation_failures += 1
+                                        cache_hit_response = None
+                                        logger.info(
+                                            "Semantic cache entry rejected by response guardrails",
+                                            extra={
+                                                "request_id": request_id,
+                                                "team_id": str(auth_result.team_id),
+                                            },
+                                        )
+                                cache_hit = cache_hit_response is not None
+                                cache_status = "HIT" if cache_hit else "MISS"
                                 request.app.state.cache_metrics.record_lookup(
-                                    cache_result.response is not None,
+                                    cache_hit,
                                     cache_result.similarity,
                                     cache_lookup_ms,
                                 )
@@ -666,8 +986,8 @@ def create_app(
                                     cache_lookup_ms,
                                     request.app.state.cache_metrics,
                                 )
-                                if cache_result.response is not None:
-                                    cached = copy.deepcopy(cache_result.response)
+                                if cache_hit_response is not None:
+                                    cached = copy.deepcopy(cache_hit_response)
                                     cached.pop("usage", None)
                                     response_headers = {
                                         "X-Tomato-Cache": "HIT",
@@ -718,6 +1038,7 @@ def create_app(
                     completed: bool,
                     cached_response: dict[str, Any] | None,
                 ) -> None:
+                    nonlocal reservation_created
                     await request.app.state.usage_accountant.reconcile(
                         reservation_id=reservation_id,
                         request_id=UUID(request_id),
@@ -729,20 +1050,109 @@ def create_app(
                         model_by_id=request.app.state.model_catalog.by_model_id,
                         commit_usage=completed or totals is not None,
                     )
+                    reservation_created = False
                     if (
                         completed
+                        and output_validator is None
                         and cache_request is not None
                         and cache_embedding is not None
                         and cache_status == "MISS"
                         and cached_response is not None
                         and _cacheable_completion_response(cached_response)
+                    ):
+                        safe_response, response_redactions = (
+                            guardrails.redact_response(cached_response)
+                        )
+                        _record_redactions(
+                            guardrail_metrics,
+                            response_redactions,
+                            request_id,
+                            auth_result.team_id,
+                        )
+                        if not any(response_redactions.values()) and (
+                            await request.app.state.cache_hooks.before_store(
+                                cache_request, safe_response
+                            )
+                        ):
+                            try:
+                                await request.app.state.semantic_cache.store(
+                                    cache_request, cache_embedding, safe_response
+                                )
+                            except CacheUnavailable as exc:
+                                logger.warning(
+                                    "Semantic cache storage unavailable after stream completion",
+                                    extra={
+                                        "request_id": request_id,
+                                        "team_id": str(auth_result.team_id),
+                                        **cache_error_log_context(exc),
+                                    },
+                                )
+
+                reservation_owned_by_stream = True
+                cache_accumulator = (
+                    StreamCacheAccumulator()
+                    if (
+                        (cache_request is not None and cache_embedding is not None)
+                        or output_validator is not None
+                    )
+                    else None
+                )
+                if output_validator is not None:
+                    buffered_chunks = [
+                        chunk
+                        async for chunk in _committed_stream(
+                            stream_route,
+                            diagnostics,
+                            finalize_stream_usage,
+                            cache_accumulator,
+                        )
+                    ]
+                    if _sse_has_error(buffered_chunks):
+                        _log_diagnostics(diagnostics)
+                        return JSONResponse(
+                            status_code=502,
+                            content=_openai_error(
+                                "The provider stream failed before a validated response was available",
+                                "upstream_error",
+                                "stream_validation_failed",
+                            ),
+                            headers={"X-Request-ID": request_id},
+                        )
+                    streamed_response = (
+                        cache_accumulator.response()
+                        if cache_accumulator is not None
+                        else None
+                    )
+                    if streamed_response is None:
+                        _log_diagnostics(diagnostics)
+                        return _structured_output_error(request_id)
+                    validated_response, response_provider = (
+                        await validate_structured_response(
+                            streamed_response, stream_route.provider_name
+                        )
+                    )
+                    if (
+                        validated_response is None
+                        or response_provider is None
+                    ):
+                        _log_diagnostics(diagnostics)
+                        return _structured_output_error(request_id)
+                    sanitized_response = validated_response
+                    buffered_chunks = cached_stream(
+                        sanitized_response, include_usage=True
+                    )
+                    if (
+                        cache_request is not None
+                        and cache_embedding is not None
+                        and cache_status == "MISS"
+                        and _cacheable_completion_response(sanitized_response)
                         and await request.app.state.cache_hooks.before_store(
-                            cache_request, cached_response
+                            cache_request, sanitized_response
                         )
                     ):
                         try:
                             await request.app.state.semantic_cache.store(
-                                cache_request, cache_embedding, cached_response
+                                cache_request, cache_embedding, sanitized_response
                             )
                         except CacheUnavailable as exc:
                             logger.warning(
@@ -753,13 +1163,19 @@ def create_app(
                                     **cache_error_log_context(exc),
                                 },
                             )
-
-                reservation_owned_by_stream = True
-                cache_accumulator = (
-                    StreamCacheAccumulator()
-                    if cache_request is not None and cache_embedding is not None
-                    else None
-                )
+                    _log_diagnostics(diagnostics)
+                    return StreamingResponse(
+                        iter(buffered_chunks),
+                        media_type="text/event-stream",
+                        headers={
+                            "Cache-Control": "no-cache",
+                            "Connection": "keep-alive",
+                            "X-Accel-Buffering": "no",
+                            "X-Tomato-Provider": response_provider,
+                            "X-Tomato-Cache": cache_status,
+                            "X-Request-ID": request_id,
+                        },
+                    )
                 return StreamingResponse(
                     _committed_stream(
                         stream_route,
@@ -802,33 +1218,54 @@ def create_app(
                 model_by_id=request.app.state.model_catalog.by_model_id,
                 commit_usage=True,
             )
+            response_body, response_provider = await validate_structured_response(
+                route.response, route.provider_name
+            )
+            if response_body is None or response_provider is None:
+                _log_diagnostics(diagnostics)
+                return _structured_output_error(request_id)
+
             if (
                 cache_request is not None
                 and cache_embedding is not None
                 and cache_status == "MISS"
-                and _cacheable_completion_response(route.response)
+                and _cacheable_completion_response(response_body)
                 and await request.app.state.cache_hooks.before_store(
-                    cache_request, route.response
+                    cache_request, response_body
                 )
             ):
-                try:
-                    await request.app.state.semantic_cache.store(
-                        cache_request, cache_embedding, route.response
+                cache_response = response_body
+                should_store = True
+                if output_validator is None:
+                    cache_response, response_redactions = guardrails.redact_response(
+                        response_body
                     )
-                except CacheUnavailable as exc:
-                    logger.warning(
-                        "Semantic cache storage unavailable after completion",
-                        extra={
-                            "request_id": request_id,
-                            "team_id": str(auth_result.team_id),
-                            **cache_error_log_context(exc),
-                        },
+                    _record_redactions(
+                        guardrail_metrics,
+                        response_redactions,
+                        request_id,
+                        auth_result.team_id,
                     )
+                    should_store = not any(response_redactions.values())
+                if should_store:
+                    try:
+                        await request.app.state.semantic_cache.store(
+                            cache_request, cache_embedding, cache_response
+                        )
+                    except CacheUnavailable as exc:
+                        logger.warning(
+                            "Semantic cache storage unavailable after completion",
+                            extra={
+                                "request_id": request_id,
+                                "team_id": str(auth_result.team_id),
+                                **cache_error_log_context(exc),
+                            },
+                        )
             _log_diagnostics(diagnostics)
             return JSONResponse(
-                content=route.response,
+                content=response_body,
                 headers={
-                    "X-Tomato-Provider": route.provider_name,
+                    "X-Tomato-Provider": response_provider,
                     "X-Tomato-Cache": cache_status,
                     "X-Request-ID": request_id,
                 },

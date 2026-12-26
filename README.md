@@ -195,6 +195,39 @@ columns. Apply pending migrations with `alembic upgrade head` after configuring
 tokens are marked `estimated_legacy` when they were successful, but their
 original estimate amounts were not persisted and cannot be reconstructed.
 
+## Guardrails
+
+Guardrails run before cache eligibility, embedding, and provider inference.
+Prompt strings are redacted for Indian phone numbers, email addresses, Aadhaar
+number patterns, and PAN numbers, using `[PHONE]`, `[EMAIL]`, `[AADHAAR]`, and
+`[PAN]` placeholders. Redaction counts are logged without prompt text. Inputs
+that needed redaction bypass semantic caching so distinct sensitive inputs
+cannot collide after being replaced by the same placeholder. Team
+`blocked_topics` are matched case-insensitively after Unicode normalization
+and whitespace/punctuation normalization; a match returns HTTP 400 with
+`error.code=blocked_topic` before any embedding or generation request.
+
+Chat completions accept OpenAI-compatible `response_format` values
+`{"type":"json_object"}` and `{"type":"json_schema","json_schema":{...}}`.
+Generated content is parsed and validated locally with `jsonschema`. A failed
+validation triggers exactly one internally accounted repair completion through
+the existing provider routing pipeline; that repair does not consume another
+client RPM request. If it still fails, Tomato AI returns a structured HTTP 502
+error. Schema-constrained streams are buffered until validation/repair finishes,
+then emitted as SSE so invalid JSON is never sent. Ordinary streams remain
+incremental. Cache compatibility includes the exact response format and a
+guardrail-version marker; cache hits are rechecked against response guardrails.
+Responses are sanitized before storage; raw PII is never persisted in the
+semantic cache.
+
+Guardrail counters (PII type counts, blocked requests, validation failures,
+repair attempts, and repair successes) are maintained in process at
+`app.state.guardrail_metrics`. This is not a distributed metrics backend.
+Detection uses format patterns rather than authoritative identity validation,
+so operators should not treat redaction as a substitute for data minimization
+or access controls. No additional environment variables are required; these
+guardrails are enabled by default.
+
 ## Tests
 
 Run the offline suite (no provider credentials or external API calls needed):

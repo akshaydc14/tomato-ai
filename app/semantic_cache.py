@@ -16,6 +16,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
+from app.guardrails import CACHE_GUARDRAIL_VERSION
 from app.models import SemanticCacheEntry
 
 logger = logging.getLogger(__name__)
@@ -169,6 +170,7 @@ class CacheEligibility:
             for key in sorted(_GENERATION_PARAMETERS)
             if key in payload
         }
+        parameters["_guardrail_version"] = CACHE_GUARDRAIL_VERSION
         try:
             json.dumps(parameters, sort_keys=True, separators=(",", ":"))
         except (TypeError, ValueError):
@@ -502,7 +504,9 @@ def cosine_similarity(left: list[float], right: list[float]) -> float:
     return dot / (left_norm * right_norm)
 
 
-def cached_stream(response: dict[str, Any]) -> list[str]:
+def cached_stream(
+    response: dict[str, Any], *, include_usage: bool = False
+) -> list[str]:
     choice = response["choices"][0]
     message = choice["message"]
     common = {
@@ -537,6 +541,14 @@ def cached_stream(response: dict[str, Any]) -> list[str]:
             ],
         }
     )
+    if include_usage and isinstance(response.get("usage"), dict):
+        chunks.append(
+            {
+                **common,
+                "choices": [],
+                "usage": response["usage"],
+            }
+        )
     return [
         *(f"data: {json.dumps(chunk, separators=(',', ':'), ensure_ascii=False)}\n\n" for chunk in chunks),
         "data: [DONE]\n\n",
