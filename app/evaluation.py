@@ -338,6 +338,7 @@ class EvaluationWorker:
                     totals=None,
                     model_by_id=self._model_catalog.by_model_id,
                     commit_usage=bool(diagnostics.attempts),
+                    payload=payload,
                 )
             )
             raise
@@ -357,6 +358,7 @@ class EvaluationWorker:
                 totals=None,
                 model_by_id=self._model_catalog.by_model_id,
                 commit_usage=False,
+                payload=payload,
             )
             return EvaluationCaseOutcome(error_code="upstream_error")
 
@@ -372,6 +374,7 @@ class EvaluationWorker:
             totals=totals,
             model_by_id=self._model_catalog.by_model_id,
             commit_usage=True,
+            payload=payload,
         )
         elapsed_ms = Decimal(str((time.monotonic() - started) * 1000))
         choices = route.response.get("choices")

@@ -4,6 +4,24 @@ Tomato AI is an OpenAI-compatible FastAPI gateway with Groq and Gemini
 providers, PostgreSQL-backed teams and API keys, policy-based model routing,
 and bounded retry/fallback behavior.
 
+## Submission status (M1–M8)
+
+| Milestone | Status | What is present | Important qualification |
+| --- | --- | --- | --- |
+| M1 Gateway | Complete | OpenAI-compatible chat completions, team API keys, SSE and tools through Groq and Gemini adapters. | Provider-specific live behavior depends on upstream accounts and model support; automated provider tests are mocked. |
+| M2 Routing and resilience | Complete for one instance | Three routing policies, capability filtering, bounded retries, fallback, circuit breakers, and request-scoped chaos testing. | Circuit state and latency observations are in memory and do not coordinate across instances. |
+| M3 Budgets and usage | Partial | RPM limits, atomic reservations, per-attempt actual usage, and explicit conservative estimates for dispatched attempts with missing usage. | Unknown-usage charges are estimates, not provider invoices; the built-in prices and byte-based input estimate need operator validation. |
+| M4 Semantic cache | Partial | Team-isolated pgvector cache, compatibility checks, TTL, and semantic conflict verification. | Match verification is heuristic; the current exact vector scan has no ANN index, so residual false-hit risk and scale limits remain. |
+| M5 Guardrails | Complete with pattern-based detection | Indian PII redaction, blocked topics, schema validation and one repair attempt. | Pattern matching is not a guarantee of detecting every PII representation. |
+| M6 Prompt registry and evals | Partial | Team-scoped immutable versions, datasets, four-way jobs, metrics, and promotion. | The worker runs in-process; multi-instance job claiming and exactly-once external inference are not provided. |
+| M7 Observability | Partial | Async trace publishing, Redis queue, PostgreSQL persistence, APIs and dashboard. | A bounded in-memory buffer can drop traces when publishing repeatedly fails or the buffer fills. |
+| M8 Refund agent | Complete as a reference app; hosted URL pending | Persistent mock orders locally, deterministic eligibility, explicit confirmation, idempotency, tool loop and UI. | The hosted agent URL was not supplied or live-verified. Hosted SQLite on Render Free is ephemeral. |
+
+These statuses describe the checked-in implementation, not a claim that every
+external service or deployment is currently healthy. See
+[ARCHITECTURE.md](./ARCHITECTURE.md) for components, request flows, and scale
+trade-offs.
+
 ## Local setup
 
 1. Create a virtual environment and install the package:
@@ -38,6 +56,55 @@ schema defaults: 60 RPM, the default budget, no blocked topics, and the
 `cheapest` routing policy. `GET /api/eval/providers` returns exactly
 `{"providers":["groq","gemini"]}`. Keep evaluation endpoints disabled in
 production unless they are intentionally needed.
+
+## Evaluator access
+
+The supplied gateway deployment URL is
+<https://tomato-ai-hvkt.onrender.com>. To create a temporary team key for
+testing, the deployed gateway must have `GATEWAY_EVAL_ENABLED=true`, a working
+PostgreSQL migration, and its normal Redis/provider configuration. The team
+creation endpoint is intentionally gated by that flag and returns the new
+plaintext key once; keep it in a shell variable and do not paste it into source
+control, tickets, or logs. Anyone who can reach this endpoint while the flag is
+enabled can create a test team, so turn it off when evaluator access is no
+longer needed.
+
+PowerShell example (uses a small disposable test budget; inference can incur
+provider charges):
+
+```powershell
+$base = "https://tomato-ai-hvkt.onrender.com"
+$team = Invoke-RestMethod -Method Post `
+  -Uri "$base/api/eval/team" `
+  -ContentType "application/json" `
+  -Body '{"rpm":10,"budget_inr":5,"blocked_topics":[]}'
+$env:TOMATO_API_KEY = $team.api_key
+
+Invoke-RestMethod -Method Get -Uri "$base/api/eval/providers"
+Invoke-RestMethod -Method Post `
+  -Uri "$base/v1/chat/completions" `
+  -Headers @{ Authorization = "Bearer $env:TOMATO_API_KEY" } `
+  -ContentType "application/json" `
+  -Body '{"model":"auto","messages":[{"role":"user","content":"Reply with READY"}]}'
+```
+
+`GET /api/eval/providers` returns the provider names accepted by
+`X-Tomato-Chaos: fail-provider=<name>`. To exercise chaos tests, send that
+header on the completion request while evaluation mode remains enabled. Do not
+send real customer data through an evaluation deployment.
+
+## Deployment URLs and live verification
+
+| Service | URL | Verification |
+| --- | --- | --- |
+| Gateway | <https://tomato-ai-hvkt.onrender.com> | Supplied deployment URL. On 2026-12-27, the health and root URL checks made while preparing this submission returned HTTP 502; recheck before evaluator use. |
+| Swagger / OpenAPI | <https://tomato-ai-hvkt.onrender.com/docs> and <https://tomato-ai-hvkt.onrender.com/openapi.json> | Routes are provided by FastAPI; live reachability was not confirmed. |
+| Observability dashboard | <https://tomato-ai-hvkt.onrender.com/observability> | Route is implemented; live reachability was not confirmed. |
+| Refund agent | Not supplied | Set `REFUND_AGENT_URL` on the gateway after the separate refund-agent Render service has a real URL. Do not treat the placeholder or local URL as a hosted deployment. |
+
+The verification notes above distinguish code/test evidence from live service
+evidence. The automated test suite does not call real providers or prove that
+Neon, Upstash, or Render is healthy.
 
 ## Routing and model metadata
 
@@ -114,29 +181,42 @@ configured cold-start latency and in-memory EWMA observations.
   over this cap are rejected with HTTP 400. The reservation covers configured
   retries and eligible fallback models, then unused allowance is released when
   provider usage is available.
-- Both streaming and non-streaming requests persist provider-reported input,
-  output, and total token fields when returned. Streaming requests set
-  `stream_options.include_usage=true`. Missing counts stay SQL `NULL`; they are
-  never fabricated. For successful responses with missing usage, the
-  reservation is conservatively charged against the budget, while the usage
-  row continues to show unknown counts and cost.
+- Every dispatched generation attempt has its own `usage_records` row,
+  including retries, fallback, provider errors, timeouts, and cancellations.
+  Streaming requests set `stream_options.include_usage=true`; parsed final
+  usage is attributed to that stream attempt. Provider-reported input, output,
+  and total fields are retained when available. Missing fields remain `NULL`
+  in the actual columns and are represented separately in
+  `estimated_input_tokens`, `estimated_output_tokens`,
+  `estimated_total_tokens`, and `estimated_cost_inr`.
+- `usage_basis` labels a row `provider_reported`, `mixed`, `estimated`, or
+  `not_attempted`. If usage is partial, only missing components are estimated;
+  actual components are not charged a second time. Dispatched calls with
+  unknown usage use serialized request bytes as a conservative input-token
+  estimate and the requested output maximum as the output estimate. Simulated
+  chaos failures and attempts that never reached the provider are not billed.
+  Reservations cover the maximum configured retry/fallback envelope; actual
+  usage and estimates for dispatched attempts are charged once, then unused
+  reservation is released.
 - INR costs use decimal arithmetic with each model's configured USD input and
   output prices (`*_price_per_million_usd`) and `GATEWAY_USD_TO_INR`. The
   built-in catalog prices are estimates and must be updated to match actual
   provider pricing. Every custom eligible model needs both price fields or
   budgeted requests fail closed with HTTP 503. Explicit zero prices are treated
   as free. The conversion factor is operator-configured, not a live exchange-
-  rate feed. Exact costs are recorded only when both input and output usage
-  are reported.
-- Failed generation requests and cancellations release unused generation
-  reservations and retain attempt rows with nullable token/cost fields.
-  Providers do not consistently report usage for failed or interrupted calls,
-  so those calls cannot be reliably charged as actual spend. A database outage during reservation or
-  reconciliation returns/fails the request closed; a failed reconciliation
-  can leave its reservation in place and may require operational cleanup.
-- Budget counters and usage ledgers require migration `0002_usage_accounting`.
-  Existing team budgets remain the configured ceilings; prior usage before
-  this migration is not backfilled.
+  rate feed. `cost_inr` contains the priced provider-reported components;
+  `estimated_cost_inr` contains only the cost of components whose usage was
+  missing.
+- A provider may omit usage on a failed or interrupted request, or may not
+  report billable work in its error response. Such dispatched attempts are
+  charged a conservative estimate and clearly marked, which can overstate or
+  understate the provider invoice. Provider-reported values take precedence
+  for reported components. This ledger is internal budget accounting, not an
+  invoice reconciliation system. A database outage during reconciliation can
+  leave a reservation for operational cleanup.
+- Run `alembic upgrade head` to apply generation-attempt estimate columns in
+  migration `0009_usage_attempt_cost` (and any earlier pending migrations).
+  Existing usage rows are not retroactively estimated or backfilled.
 
 ## Semantic response cache
 
@@ -516,16 +596,27 @@ free service and shares that service's free-tier quota.
 
 ## Tests
 
-Run the offline suite (no provider credentials or external API calls needed):
+Install test dependencies and run the offline suite (no provider credentials or
+external API calls needed):
 
 ```powershell
-python -m pytest
+python -m pip install -e ".[test]"
+python -m pytest -q
 ```
+
+The checked-in automated suite uses mocked provider and Redis HTTP calls and
+SQLite test databases. On 2026-12-27, the suite passed with 139 tests after the
+landing-page regression tests were added. It does not claim successful live
+provider inference. Manually performed configuration, deployment, provider
+tests, or other operator checks should be recorded separately and only when
+actually completed.
 
 ## Render deployment
 
 - **Build command:** `pip install .`
-- **Pre-deploy command:** `alembic upgrade head`
+- **Database migration:** run `alembic upgrade head` as a one-off migration
+  before the first start and whenever a migration is introduced. The checked-in
+  `render.yaml` does not automatically run this command.
 - **Start command:** `python -m app.render_service`
 - **Health check:** `/health`
 
@@ -578,6 +669,19 @@ Configure these Render environment variables:
 | `TOMATO_REFUND_DEMO_TOKEN` | Recommended for hosted demo | Shared demo access token required by the refund app's chat and order APIs when configured. |
 | `TOMATO_AGENT_MODEL` | Refund demo | `auto` or a registered public model ID; defaults to `auto`. |
 | `TOMATO_REFUND_DB_PATH` | Refund demo | SQLite database file path; defaults inside `examples/refund_agent/data`. |
+| `REFUND_AGENT_URL` | Gateway landing page | Public URL of the separately deployed refund-agent service. Leave blank until the real URL is known. |
 
 Do not commit `.env` or put provider credentials in source control. Rotate any
 credential that has been exposed.
+
+## AI usage log
+
+- ChatGPT assisted with architecture planning, implementation guidance,
+  debugging, and verification strategy.
+- Codex assisted with implementation, regression tests, debugging, and code
+  audits.
+- I performed configuration, deployment, live testing, and iterative
+  validation.
+
+This log records the stated division of work. It does not imply that every
+deployed endpoint was live-verified during the final documentation changes.

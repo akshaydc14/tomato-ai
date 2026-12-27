@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from typing import Any
 
 from app.circuit_breaker import (
     CircuitBreaker,
@@ -24,6 +25,7 @@ from app.providers.base import (
     ProviderTransportError,
     ProviderUpstreamError,
 )
+from app.usage import UsageTotals
 
 
 @dataclass
@@ -34,7 +36,7 @@ class RoutingDiagnostics:
     started_at: float = field(default_factory=time.monotonic)
     selected_provider: str | None = None
     attempted_providers: list[str] = field(default_factory=list)
-    attempts: list[dict[str, str]] = field(default_factory=list)
+    attempts: list[dict[str, Any]] = field(default_factory=list)
     final_attempt_index: int | None = None
     retries: int = 0
     fallback_reasons: list[str] = field(default_factory=list)
@@ -184,7 +186,9 @@ class RoutingService:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         await breaker.abandon(permit)
+                        diagnostics.attempts[attempt_index]["status"] = "not_sent"
                         raise AllProvidersFailedError(last_error)
+                    diagnostics.attempts[attempt_index]["dispatched"] = True
                     started = time.monotonic()
                     try:
                         result = await asyncio.wait_for(
@@ -199,7 +203,14 @@ class RoutingService:
                         error.__cause__ = exc
                     except (ProviderUpstreamError, ProviderTransportError) as exc:
                         error = exc
+                        if isinstance(exc, ProviderUpstreamError):
+                            _capture_attempt_usage(
+                                diagnostics.attempts[attempt_index], exc.body
+                            )
                     else:
+                        _capture_attempt_usage(
+                            diagnostics.attempts[attempt_index], result.get("usage")
+                        )
                         elapsed = time.monotonic() - started
                         self.latencies.observe(model.model_id, elapsed * 1000)
                         await breaker.record_success(permit)
@@ -216,7 +227,8 @@ class RoutingService:
                 self.latencies.observe(model.model_id, elapsed * 1000)
                 diagnostics.latency_ms = elapsed * 1000
                 last_error = error
-                diagnostics.attempts[attempt_index]["status"] = "failed"
+                if not chaos_failure:
+                    diagnostics.attempts[attempt_index]["status"] = "failed"
                 if isinstance(error, ProviderUpstreamError) and not _is_retryable(error):
                     await breaker.record_success(permit)
                     await self._capture_circuit_state(diagnostics, provider_name, breaker)
@@ -285,7 +297,9 @@ class RoutingService:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         await breaker.abandon(permit)
+                        diagnostics.attempts[attempt_index]["status"] = "not_sent"
                         raise AllProvidersFailedError(last_error)
+                    diagnostics.attempts[attempt_index]["dispatched"] = True
                     started = time.monotonic()
                     try:
                         iterator = await asyncio.wait_for(
@@ -316,6 +330,10 @@ class RoutingService:
                         error.__cause__ = exc
                     except (ProviderUpstreamError, ProviderTransportError) as exc:
                         error = exc
+                        if isinstance(exc, ProviderUpstreamError):
+                            _capture_attempt_usage(
+                                diagnostics.attempts[attempt_index], exc.body
+                            )
                     else:
                         elapsed = time.monotonic() - started
                         self.latencies.observe(model.model_id, elapsed * 1000)
@@ -341,7 +359,8 @@ class RoutingService:
                 self.latencies.observe(model.model_id, elapsed * 1000)
                 diagnostics.latency_ms = elapsed * 1000
                 last_error = error
-                diagnostics.attempts[attempt_index]["status"] = "failed"
+                if not chaos_failure:
+                    diagnostics.attempts[attempt_index]["status"] = "failed"
                 if isinstance(error, ProviderUpstreamError) and not _is_retryable(error):
                     await breaker.record_success(permit)
                     await self._capture_circuit_state(diagnostics, provider_name, breaker)
@@ -401,6 +420,19 @@ class RoutingService:
 
 def _provider_payload(payload: dict, model: ModelMetadata) -> dict:
     return {**payload, "model": model.upstream_model_id}
+
+
+def _capture_attempt_usage(attempt: dict[str, Any], response_usage: Any) -> None:
+    usage = response_usage
+    if isinstance(response_usage, dict):
+        nested_usage = response_usage.get("usage")
+        error = response_usage.get("error")
+        error_usage = error.get("usage") if isinstance(error, dict) else None
+        if isinstance(nested_usage, dict):
+            usage = nested_usage
+        elif isinstance(error_usage, dict):
+            usage = error_usage
+    attempt.update(UsageTotals.from_provider_usage(usage).as_attempt_metadata())
 
 
 def _is_retryable(error: ProviderUpstreamError) -> bool:

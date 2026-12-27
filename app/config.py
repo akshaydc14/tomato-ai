@@ -48,6 +48,7 @@ class Settings(BaseSettings):
     gateway_latency_ewma_alpha: float = Field(default=0.25, gt=0, le=1)
     gateway_usd_to_inr: Decimal = Field(default=Decimal("83.00"), gt=0)
     gateway_budget_max_output_tokens: int = Field(default=4096, ge=1)
+    refund_agent_url: str = ""
     log_level: str = "INFO"
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")

@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import html
 import json
 import logging
 import re
@@ -7,12 +8,14 @@ import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.auth import (
@@ -318,6 +321,10 @@ async def _committed_stream(
         totals = usage_parser.finish()
         cached_response = cache_accumulator.response() if cache_accumulator else None
         if diagnostics.final_attempt_index is not None:
+            if totals is not None:
+                diagnostics.attempts[diagnostics.final_attempt_index].update(
+                    totals.as_attempt_metadata()
+                )
             diagnostics.attempts[diagnostics.final_attempt_index]["status"] = (
                 "succeeded" if completed else "cancelled" if not failed else "failed"
             )
@@ -505,6 +512,18 @@ def create_app(
     app.add_middleware(TraceCaptureMiddleware, app_state=app.state)
     register_control_plane_routes(app)
     register_observability_routes(app)
+
+    @app.get("/", include_in_schema=False)
+    async def landing_page() -> HTMLResponse:
+        landing_path = Path(__file__).parent / "static" / "index.html"
+        content = landing_path.read_text(encoding="utf-8")
+        refund_url = _public_http_url(app_settings.refund_agent_url)
+        if refund_url is not None:
+            content = content.replace(
+                'data-refund-agent-url=""',
+                f'data-refund-agent-url="{html.escape(refund_url, quote=True)}"',
+            )
+        return HTMLResponse(content=content)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -788,6 +807,7 @@ def create_app(
                     totals=None,
                     model_by_id=request.app.state.model_catalog.by_model_id,
                     commit_usage=False,
+                    payload=payload,
                 )
             except UsageAccountingUnavailable:
                 logger.exception(
@@ -840,6 +860,7 @@ def create_app(
                     totals=totals,
                     model_by_id=request.app.state.model_catalog.by_model_id,
                     commit_usage=commit_usage,
+                    payload=repair_payload,
                 )
 
             try:
@@ -1209,6 +1230,7 @@ def create_app(
                         totals=totals,
                         model_by_id=request.app.state.model_catalog.by_model_id,
                         commit_usage=completed or totals is not None,
+                        payload=payload,
                     )
                     reservation_created = False
                     if (
@@ -1379,6 +1401,7 @@ def create_app(
                 totals=totals,
                 model_by_id=request.app.state.model_catalog.by_model_id,
                 commit_usage=True,
+                payload=payload,
             )
             response_body, response_provider = await validate_structured_response(
                 route.response, route.provider_name
@@ -1450,6 +1473,7 @@ def create_app(
                             totals=None,
                             model_by_id=request.app.state.model_catalog.by_model_id,
                             commit_usage=False,
+                            payload=payload,
                         )
                     )
                 except UsageAccountingUnavailable:
@@ -1593,6 +1617,25 @@ def create_app(
                 )
 
     return app
+
+
+def _public_http_url(value: str) -> str | None:
+    candidate = value.strip()
+    if not candidate:
+        return None
+    try:
+        parsed = urlsplit(candidate)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.netloc
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        parsed.port
+    except ValueError:
+        return None
+    return candidate
 
 
 app = create_app()

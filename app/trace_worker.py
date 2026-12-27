@@ -179,10 +179,34 @@ class TraceWorker:
         result = await session.execute(
             select(
                 UsageRecord.request_id,
-                func.sum(UsageRecord.input_tokens),
-                func.sum(UsageRecord.output_tokens),
-                func.sum(UsageRecord.total_tokens),
-                func.sum(UsageRecord.cost_inr),
+                func.sum(
+                    func.coalesce(UsageRecord.input_tokens, 0)
+                    + case(
+                        (
+                            UsageRecord.total_tokens.is_(None),
+                            func.coalesce(UsageRecord.estimated_input_tokens, 0),
+                        ),
+                        else_=0,
+                    )
+                ),
+                func.sum(
+                    func.coalesce(UsageRecord.output_tokens, 0)
+                    + case(
+                        (
+                            UsageRecord.total_tokens.is_(None),
+                            func.coalesce(UsageRecord.estimated_output_tokens, 0),
+                        ),
+                        else_=0,
+                    )
+                ),
+                func.sum(
+                    func.coalesce(UsageRecord.total_tokens, 0)
+                    + func.coalesce(UsageRecord.estimated_total_tokens, 0)
+                ),
+                func.sum(
+                    func.coalesce(UsageRecord.cost_inr, 0)
+                    + func.coalesce(UsageRecord.estimated_cost_inr, 0)
+                ),
             )
             .where(UsageRecord.request_id.in_(request_ids))
             .group_by(UsageRecord.request_id)

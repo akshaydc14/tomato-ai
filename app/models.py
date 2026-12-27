@@ -143,6 +143,13 @@ class UsageRecord(Base):
     output_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     total_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     cost_inr: Mapped[Decimal | None] = mapped_column(Numeric(20, 8), nullable=True)
+    estimated_input_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    estimated_output_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    estimated_total_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    estimated_cost_inr: Mapped[Decimal | None] = mapped_column(Numeric(20, 8), nullable=True)
+    usage_basis: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="unknown", server_default="unknown"
+    )
     status: Mapped[str] = mapped_column(String(32), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()

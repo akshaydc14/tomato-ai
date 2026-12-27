@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import SQLAlchemyError
@@ -57,6 +57,17 @@ class UsageTotals:
             _nonnegative_int(usage.get("completion_tokens", usage.get("output_tokens"))),
             _nonnegative_int(usage.get("total_tokens")),
         )
+
+    def as_attempt_metadata(self) -> dict[str, int]:
+        return {
+            key: value
+            for key, value in (
+                ("input_tokens", self.input_tokens),
+                ("output_tokens", self.output_tokens),
+                ("total_tokens", self.total_tokens),
+            )
+            if value is not None
+        }
 
 
 class StreamUsageParser:
@@ -161,6 +172,24 @@ def calculate_cost_inr(
     ) / _MILLION * usd_to_inr
 
 
+def estimate_attempt_components(
+    payload: dict[str, Any], model: ModelMetadata
+) -> tuple[int, int, Decimal, Decimal]:
+    input_tokens = max(1, len(json.dumps(payload, ensure_ascii=False).encode("utf-8")))
+    output_tokens = int(payload.get("max_completion_tokens") or payload.get("max_tokens") or 0)
+    input_cost = (
+        Decimal(input_tokens)
+        * Decimal(str(model.input_price_per_million_usd))
+        / _MILLION
+    )
+    output_cost = (
+        Decimal(output_tokens)
+        * Decimal(str(model.output_price_per_million_usd))
+        / _MILLION
+    )
+    return input_tokens, output_tokens, input_cost, output_cost
+
+
 def estimate_embedding_reservation(text: str, settings: Settings) -> UsageReservationEstimate:
     input_tokens = max(1, len(text.encode("utf-8")))
     cost = (
@@ -251,42 +280,148 @@ class UsageAccountant:
         request_id: UUID,
         team_id: UUID,
         api_key_id: UUID,
-        attempts: list[dict[str, str]],
+        attempts: list[dict[str, Any]],
         final_attempt_index: int | None,
         totals: UsageTotals | None,
         model_by_id: dict[str, ModelMetadata],
         commit_usage: bool,
+        payload: dict[str, Any] | None = None,
     ) -> None:
         try:
             async with self._session_factory() as session:
                 async with session.begin():
-                    reservation = await session.get(UsageReservation, reservation_id)
+                    reservation = await session.scalar(
+                        select(UsageReservation)
+                        .where(UsageReservation.id == reservation_id)
+                        .with_for_update()
+                    )
                     if reservation is None:
                         raise UsageAccountingUnavailable(
                             "Usage reservation is missing during reconciliation"
                         )
-                    final_usage = totals or UsageTotals(None, None, None)
-                    final_cost: Decimal | None = None
                     if (
-                        commit_usage
+                        totals is not None
                         and final_attempt_index is not None
-                        and final_attempt_index < len(attempts)
-                    ):
-                        attempt = attempts[final_attempt_index]
-                        metadata = model_by_id.get(attempt["model"])
-                        if metadata is not None:
-                            final_cost = calculate_cost_inr(
-                                final_usage, metadata, self._settings.gateway_usd_to_inr
-                            )
-
-                    for index, attempt in enumerate(attempts):
-                        is_final = (
+                        and 0 <= final_attempt_index < len(attempts)
+                        and (
                             commit_usage
-                            and index == final_attempt_index
-                            and totals is not None
+                            or attempts[final_attempt_index].get("status") == "cancelled"
                         )
-                        usage = final_usage if is_final else UsageTotals(None, None, None)
-                        cost = final_cost if is_final else None
+                    ):
+                        attempts[final_attempt_index].update(
+                            {
+                                key: value
+                                for key, value in totals.as_attempt_metadata().items()
+                                if key not in attempts[final_attempt_index]
+                            }
+                        )
+
+                    charged_tokens = 0
+                    charged_cost = Decimal("0")
+                    for attempt in attempts:
+                        dispatched = attempt.get("dispatched") is True
+                        usage = UsageTotals.from_provider_usage(attempt)
+                        model = model_by_id.get(attempt["model"])
+                        estimated_input: int | None = None
+                        estimated_output: int | None = None
+                        estimated_total: int | None = None
+                        estimated_cost: Decimal | None = None
+                        actual_cost: Decimal | None = None
+                        if dispatched and model is not None:
+                            actual_cost_value = Decimal("0")
+                            has_actual_cost = False
+                            if usage.input_tokens is not None:
+                                actual_cost_value += (
+                                    Decimal(usage.input_tokens)
+                                    * Decimal(str(model.input_price_per_million_usd))
+                                    / _MILLION
+                                    * self._settings.gateway_usd_to_inr
+                                )
+                                has_actual_cost = True
+                            if usage.output_tokens is not None:
+                                actual_cost_value += (
+                                    Decimal(usage.output_tokens)
+                                    * Decimal(str(model.output_price_per_million_usd))
+                                    / _MILLION
+                                    * self._settings.gateway_usd_to_inr
+                                )
+                                has_actual_cost = True
+                            if has_actual_cost:
+                                actual_cost = actual_cost_value
+                            if (
+                                payload is not None
+                                and (
+                                    usage.input_tokens is None
+                                    or usage.output_tokens is None
+                                )
+                            ):
+                                input_estimate, output_estimate, input_cost, output_cost = (
+                                    estimate_attempt_components(payload, model)
+                                )
+                                if usage.input_tokens is None:
+                                    estimated_input = input_estimate
+                                if usage.output_tokens is None:
+                                    estimated_output = output_estimate
+                                estimated_cost = (
+                                    (
+                                        (input_cost if estimated_input is not None else Decimal("0"))
+                                        + (output_cost if estimated_output is not None else Decimal("0"))
+                                    )
+                                    * self._settings.gateway_usd_to_inr
+                                )
+
+                            actual_total = usage.total_tokens
+                            if (
+                                actual_total is None
+                                and usage.input_tokens is not None
+                                and usage.output_tokens is not None
+                            ):
+                                actual_total = usage.input_tokens + usage.output_tokens
+                            if actual_total is None:
+                                estimated_total = (
+                                    (usage.input_tokens or 0)
+                                    + (usage.output_tokens or 0)
+                                    + (estimated_input or 0)
+                                    + (estimated_output or 0)
+                                )
+                            charged_tokens += (
+                                actual_total
+                                if actual_total is not None
+                                else (usage.input_tokens or 0)
+                                + (usage.output_tokens or 0)
+                                + (estimated_input or 0)
+                                + (estimated_output or 0)
+                            )
+                            charged_cost += (actual_cost or Decimal("0")) + (
+                                estimated_cost or Decimal("0")
+                            )
+                            has_provider_usage = any(
+                                value is not None
+                                for value in (
+                                    usage.input_tokens,
+                                    usage.output_tokens,
+                                    usage.total_tokens,
+                                )
+                            )
+                            has_estimated_usage = (
+                                estimated_input is not None or estimated_output is not None
+                            )
+                            if has_provider_usage and has_estimated_usage:
+                                usage_basis = "mixed"
+                            elif has_provider_usage:
+                                usage_basis = "provider_reported"
+                            else:
+                                usage_basis = "estimated"
+                        elif dispatched:
+                            usage_basis = "unknown"
+                            actual_total = usage.total_tokens
+                            charged_tokens += actual_total or (
+                                usage.input_tokens or 0
+                            ) + (usage.output_tokens or 0)
+                        else:
+                            usage_basis = "not_attempted"
+                            actual_total = usage.total_tokens
+
                         session.add(
                             UsageRecord(
                                 request_id=request_id,
@@ -296,23 +431,17 @@ class UsageAccountant:
                                 model=attempt["model"],
                                 input_tokens=usage.input_tokens,
                                 output_tokens=usage.output_tokens,
-                                total_tokens=usage.total_tokens,
-                                cost_inr=cost,
+                                total_tokens=actual_total,
+                                cost_inr=actual_cost,
+                                estimated_input_tokens=estimated_input,
+                                estimated_output_tokens=estimated_output,
+                                estimated_total_tokens=estimated_total,
+                                estimated_cost_inr=estimated_cost,
+                                usage_basis=usage_basis,
                                 status=attempt.get("status", "unknown"),
                             )
                         )
 
-                    charged_tokens = 0
-                    charged_cost = Decimal("0")
-                    if commit_usage:
-                        charged_tokens = (
-                            final_usage.total_tokens
-                            if final_usage.total_tokens is not None
-                            else reservation.reserved_tokens
-                        )
-                        charged_cost = (
-                            final_cost if final_cost is not None else reservation.reserved_inr
-                        )
                     await session.execute(
                         update(TeamUsage)
                         .where(TeamUsage.team_id == team_id)

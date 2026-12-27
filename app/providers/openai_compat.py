@@ -87,7 +87,10 @@ class OpenAICompatProvider(ProviderAdapter):
                 logger.warning("Provider stream timed out")
                 raise ProviderTimeoutError("Provider stream timed out") from exc
             except httpx.HTTPError as exc:
-                logger.warning("Provider stream transport failed", extra={"error": str(exc)})
+                logger.warning(
+                    "Provider stream transport failed",
+                    extra={"exception_type": type(exc).__name__},
+                )
                 raise ProviderTransportError("Provider stream failed") from exc
             finally:
                 await stream_context.__aexit__(None, None, None)

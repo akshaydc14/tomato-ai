@@ -253,6 +253,46 @@ async def test_trace_worker_persists_idempotently_and_observability_is_team_scop
 
 
 @pytest.mark.asyncio
+async def test_trace_aggregates_estimated_generation_usage(settings):
+    queue = MemoryTraceQueue()
+
+    def handler(request):
+        response = completion_response()
+        body = response.json()
+        body.pop("usage")
+        return httpx.Response(200, json=body)
+
+    app, lifespan, client = await open_gateway(settings, handler, queue)
+    try:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=headers(),
+            json={
+                "model": "test-model",
+                "messages": [{"role": "user", "content": "estimate trace usage"}],
+            },
+        )
+        assert response.status_code == 200
+        await app.state.trace_publisher.flush()
+        event = queue.published[0]
+        assert event["input_tokens"] is None
+
+        worker = TraceWorker(app.state.session_factory, queue, settings)
+        await worker.process_batch()
+        async with app.state.session_factory() as session:
+            persisted = await session.get(RequestTrace, UUID(event["request_id"]))
+            record = await session.scalar(select(UsageRecord))
+
+        assert record.usage_basis == "estimated"
+        assert persisted.input_tokens == record.estimated_input_tokens
+        assert persisted.output_tokens == record.estimated_output_tokens == 32
+        assert persisted.total_tokens == record.estimated_total_tokens
+        assert persisted.cost_inr == record.estimated_cost_inr
+    finally:
+        await close_gateway(lifespan, client)
+
+
+@pytest.mark.asyncio
 async def test_trace_publish_failure_does_not_fail_inference(settings):
     queue = MemoryTraceQueue(fail_publish=True)
     app, lifespan, client = await open_gateway(

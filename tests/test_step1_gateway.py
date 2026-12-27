@@ -159,6 +159,46 @@ async def test_non_streaming_completion_forwards_payload_and_headers(settings: S
 
 
 @pytest.mark.asyncio
+async def test_gateway_landing_page_links_docs_dashboard_and_configured_refund_agent(
+    settings: Settings,
+) -> None:
+    configured = settings.model_copy(
+        update={"refund_agent_url": "https://refund-demo.example.test/"}
+    )
+    response = await request_gateway(
+        configured,
+        lambda _request: httpx.Response(500),
+        method="GET",
+        url="/",
+    )
+
+    assert response.status_code == 200
+    assert 'href="/docs"' in response.text
+    assert 'href="/observability"' in response.text
+    assert 'data-refund-agent-url="https://refund-demo.example.test/"' in response.text
+    assert 'removeAttribute("aria-disabled")' in response.text
+
+
+@pytest.mark.asyncio
+async def test_gateway_landing_page_does_not_render_invalid_refund_agent_url(
+    settings: Settings,
+) -> None:
+    configured = settings.model_copy(
+        update={"refund_agent_url": "javascript:alert(1)"}
+    )
+    response = await request_gateway(
+        configured,
+        lambda _request: httpx.Response(500),
+        method="GET",
+        url="/",
+    )
+
+    assert response.status_code == 200
+    assert 'href="javascript:alert(1)"' not in response.text
+    assert 'aria-disabled="true"' in response.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "headers",
     [{}, {"Authorization": "Bearer wrong-key"}, {"Authorization": "Basic test-client-key"}],

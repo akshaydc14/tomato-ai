@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Tomato AI OpenAI-compatible LLM gateway">
+  <title>Tomato AI Gateway</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 16px/1.5 system-ui, sans-serif;
+      color: #20352d;
+      background: #f3f7f4;
+    }
+    body {
+      max-width: 760px;
+      margin: 10vh auto;
+      padding: 0 1.25rem;
+    }
+    main {
+      padding: clamp(1.5rem, 6vw, 3rem);
+      background: white;
+      border: 1px solid #dce7df;
+      border-radius: 16px;
+      box-shadow: 0 12px 36px #18332c12;
+    }
+    h1 { margin-top: 0; color: #174f3d; }
+    .links { display: grid; gap: .75rem; margin-top: 1.5rem; }
+    a {
+      display: block;
+      padding: .9rem 1rem;
+      color: #174f3d;
+      background: #eef6ef;
+      border-radius: 8px;
+      font-weight: 650;
+      text-decoration: none;
+    }
+    a:hover, a:focus-visible { background: #dcefe1; }
+    a[aria-disabled="true"] { color: #64746b; background: #f1f3f1; }
+    .note { color: #52635a; font-size: .92rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Tomato AI</h1>
+    <p>OpenAI-compatible LLM gateway with team-scoped access, routing, guardrails, and usage controls.</p>
+    <nav class="links" aria-label="Tomato AI resources">
+      <a href="/docs">API documentation (Swagger UI)</a>
+      <a href="/observability">Observability dashboard</a>
+      <a id="refund-agent-link" href="#" data-refund-agent-url="" aria-disabled="true">
+        Refund agent demo URL is not configured
+      </a>
+    </nav>
+    <p id="refund-agent-note" class="note">
+      The refund demo is hosted separately. The operator must set REFUND_AGENT_URL
+      on this gateway service after deploying the demo.
+    </p>
+  </main>
+  <script>
+    const refundLink = document.getElementById("refund-agent-link");
+    const refundUrl = refundLink.dataset.refundAgentUrl;
+    if (refundUrl) {
+      refundLink.href = refundUrl;
+      refundLink.target = "_blank";
+      refundLink.rel = "noopener noreferrer";
+      refundLink.textContent = "Open refund agent demo (new tab)";
+      refundLink.removeAttribute("aria-disabled");
+      document.getElementById("refund-agent-note").hidden = true;
+    }
+  </script>
+</body>
+</html>

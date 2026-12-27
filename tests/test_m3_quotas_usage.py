@@ -28,6 +28,7 @@ from app.rate_limiting import (
 from app.usage import (
     BudgetExceeded,
     UsageAccountant,
+    UsageAccountingUnavailable,
     UsageTotals,
     estimate_reservation,
 )
@@ -408,7 +409,17 @@ async def test_retry_and_fallback_attempts_are_accounted_separately(settings):
     def handler(request):
         provider_requests.append(request)
         if "provider.test" in str(request.url):
-            return httpx.Response(500, json={"error": {"message": "retry"}})
+            return httpx.Response(
+                500,
+                json={
+                    "error": {"message": "retry"},
+                    "usage": {
+                        "prompt_tokens": 2,
+                        "completion_tokens": 1,
+                        "total_tokens": 3,
+                    },
+                },
+            )
         return provider_response(request)
 
     app, context, client = await open_gateway(settings, handler)
@@ -428,16 +439,29 @@ async def test_retry_and_fallback_attempts_are_accounted_separately(settings):
             ("groq", "failed"),
             ("groq", "failed"),
         ]
-        assert all(
-            record.total_tokens is None for record in records if record.provider == "groq"
-        )
+        failed_attempts = [record for record in records if record.provider == "groq"]
+        assert [
+            (
+                record.input_tokens,
+                record.output_tokens,
+                record.total_tokens,
+                record.usage_basis,
+            )
+            for record in failed_attempts
+        ] == [(2, 1, 3, "provider_reported")] * 2
+        assert all(record.usage_basis == "provider_reported" for record in failed_attempts)
         assert next(record for record in records if record.provider == "gemini").total_tokens == 5
+        assert sum(record.total_tokens for record in records) == 11
+        async with app.state.session_factory() as session:
+            usage = await session.scalar(select(TeamUsage))
+        assert usage.used_tokens == 11
+        assert usage.spent_inr == Decimal("0.00200000")
     finally:
         await close_gateway(context, client)
 
 
 @pytest.mark.asyncio
-async def test_missing_provider_usage_is_not_fabricated(settings):
+async def test_missing_provider_usage_is_estimated_and_labeled(settings):
     def handler(request):
         response = provider_response(request).json()
         response.pop("usage")
@@ -453,14 +477,49 @@ async def test_missing_provider_usage_is_not_fabricated(settings):
         assert record.output_tokens is None
         assert record.total_tokens is None
         assert record.cost_inr is None
-        assert usage.used_tokens > 0
-        assert usage.spent_inr > 0
+        assert record.estimated_input_tokens > 0
+        assert record.estimated_output_tokens == 10
+        assert record.estimated_total_tokens == (
+            record.estimated_input_tokens + record.estimated_output_tokens
+        )
+        assert record.estimated_cost_inr > 0
+        assert record.usage_basis == "estimated"
+        assert usage.used_tokens == record.estimated_total_tokens
+        assert usage.spent_inr == record.estimated_cost_inr
     finally:
         await close_gateway(context, client)
 
 
 @pytest.mark.asyncio
-async def test_failed_attempts_are_recorded_but_reservation_is_released(settings):
+async def test_partial_provider_usage_is_preserved_and_only_missing_component_estimated(settings):
+    def handler(request):
+        response = provider_response(request).json()
+        response["usage"] = {"prompt_tokens": 4}
+        return httpx.Response(200, json=response)
+
+    app, context, client = await open_gateway(settings, handler)
+    try:
+        assert (await completion(client)).status_code == 200
+        async with app.state.session_factory() as session:
+            record = await session.scalar(select(UsageRecord))
+            usage = await session.get(TeamUsage, record.team_id)
+        assert record.input_tokens == 4
+        assert record.output_tokens is None
+        assert record.total_tokens is None
+        assert record.estimated_input_tokens is None
+        assert record.estimated_output_tokens == 10
+        assert record.estimated_total_tokens == 14
+        assert record.cost_inr == Decimal("0.00032000")
+        assert record.estimated_cost_inr == Decimal("0.00160000")
+        assert record.usage_basis == "mixed"
+        assert usage.used_tokens == 14
+        assert usage.spent_inr == Decimal("0.00192000")
+    finally:
+        await close_gateway(context, client)
+
+
+@pytest.mark.asyncio
+async def test_failed_dispatched_attempt_is_estimated_and_reservation_released(settings):
     def handler(request):
         return httpx.Response(400, json={"error": {"message": "invalid"}})
 
@@ -478,8 +537,13 @@ async def test_failed_attempts_are_recorded_but_reservation_is_released(settings
             )
         assert record.status == "failed"
         assert record.total_tokens is None
-        assert usage.used_tokens == 0
+        assert record.usage_basis == "estimated"
+        assert record.estimated_total_tokens > 0
+        assert record.estimated_cost_inr > 0
+        assert usage.used_tokens == record.estimated_total_tokens
+        assert usage.spent_inr == record.estimated_cost_inr
         assert usage.reserved_tokens == 0
+        assert usage.reserved_inr == Decimal("0E-8")
         assert reservation is None
     finally:
         await close_gateway(context, client)
@@ -591,11 +655,19 @@ async def test_usage_reservation_release_for_cancelled_request(settings):
         request_id=request_id,
         team_id=team_id,
         api_key_id=uuid4(),
-        attempts=[{"provider": "groq", "model": "test-model", "status": "cancelled"}],
+        attempts=[
+            {
+                "provider": "groq",
+                "model": "test-model",
+                "status": "cancelled",
+                "dispatched": True,
+            }
+        ],
         final_attempt_index=0,
         totals=None,
         model_by_id=ModelCatalog.from_settings(settings).by_model_id,
         commit_usage=False,
+        payload={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 10},
     )
     async with factory() as session:
         usage = await session.get(TeamUsage, team_id)
@@ -605,12 +677,118 @@ async def test_usage_reservation_release_for_cancelled_request(settings):
         )
     assert usage.reserved_tokens == 0
     assert usage.reserved_inr == Decimal("0E-8")
-    assert usage.used_tokens == 0
-    assert usage.spent_inr == Decimal("0E-8")
+    assert usage.used_tokens > 0
+    assert usage.spent_inr > 0
     assert reservation is None
     assert record.status == "cancelled"
     assert record.input_tokens is None
+    assert record.usage_basis == "estimated"
+    assert record.estimated_cost_inr == usage.spent_inr
+    with pytest.raises(UsageAccountingUnavailable):
+        await accountant.reconcile(
+            reservation_id=reservation_id,
+            request_id=request_id,
+            team_id=team_id,
+            api_key_id=record.api_key_id,
+            attempts=[
+                {
+                    "provider": "groq",
+                    "model": "test-model",
+                    "status": "cancelled",
+                    "dispatched": True,
+                }
+            ],
+            final_attempt_index=0,
+            totals=None,
+            model_by_id=ModelCatalog.from_settings(settings).by_model_id,
+            commit_usage=False,
+            payload={"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 10},
+        )
+    async with factory() as session:
+        usage = await session.get(TeamUsage, team_id)
+        records = list(
+            await session.scalars(
+                select(UsageRecord).where(UsageRecord.request_id == request_id)
+            )
+        )
+    assert len(records) == 1
+    assert usage.used_tokens == record.estimated_total_tokens
+    assert usage.spent_inr == record.estimated_cost_inr
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_simulated_attempt_is_not_charged(settings):
+    settings.gateway_model_metadata_json = json.dumps(
+        MODEL_CONFIG
+        + [
+            {
+                **MODEL_CONFIG[0],
+                "model_id": "gemini-model",
+                "provider": "gemini",
+                "provider_model_id": "gemini-upstream",
+            }
+        ]
+    )
+    app, context, client = await open_gateway(settings)
+    try:
+        settings.gateway_eval_enabled = True
+        response = await completion(
+            client,
+            headers={
+                "Authorization": "Bearer legacy-client-secret",
+                "X-Tomato-Chaos": "fail-provider=groq",
+            },
+        )
+        assert response.status_code == 200
+        async with app.state.session_factory() as session:
+            records = list(await session.scalars(select(UsageRecord)))
+            usage = await session.scalar(select(TeamUsage))
+        simulated = next(record for record in records if record.status == "simulated_failure")
+        assert simulated.usage_basis == "not_attempted"
+        assert simulated.estimated_cost_inr is None
+        assert usage.used_tokens == 5
+        assert usage.spent_inr == Decimal("0.00056000")
+    finally:
+        await close_gateway(context, client)
+
+
+@pytest.mark.asyncio
+async def test_stream_transport_exception_log_excludes_exception_text(caplog):
+    from app.providers.base import ProviderTransportError
+    from app.providers.openai_compat import OpenAICompatProvider
+
+    secret_text = "https://provider.test/?api_key=never-log-this"
+
+    class BrokenStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            raise httpx.ReadError(secret_text)
+            yield b""
+
+        async def aclose(self):
+            return None
+
+    async def handler(request):
+        return httpx.Response(
+            200,
+            stream=BrokenStream(),
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        provider = OpenAICompatProvider(
+            client, "https://provider.test/v1", "provider-secret"
+        )
+        stream = await provider.stream_chat_completion({})
+        with pytest.raises(ProviderTransportError):
+            async for _ in stream:
+                pass
+
+    assert secret_text not in caplog.text
+    assert any(
+        getattr(record, "exception_type", None) == "ReadError"
+        for record in caplog.records
+    )
 
 
 def test_decimal_cost_calculation_does_not_round_through_float(settings):
