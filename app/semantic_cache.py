@@ -1,9 +1,11 @@
 import asyncio
+import hashlib
 import json
 import logging
 import math
 import re
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Protocol
@@ -124,6 +126,294 @@ class EmbeddingResult:
 class CacheLookup:
     response: dict[str, Any] | None
     similarity: float | None
+    verification_metadata: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class SemanticMatchResult:
+    accepted: bool
+    reason: str
+    exact_match: bool = False
+
+
+_WORD_RE = re.compile(r"[A-Za-z]+(?:['’-][A-Za-z]+)?")
+_NUMBER_RE = re.compile(r"(?<![\w])[-+]?\d+(?:,\d{3})*(?:\.\d+)?%?(?![\w])")
+_DATE_RE = re.compile(r"(?<!\d)\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}(?!\d)")
+_ENTITY_RE = re.compile(r"\b(?:[A-Z]{2,}|[A-Z][a-z]+(?:['’-][A-Za-z]+)?)\b")
+_MONTHS = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7,
+    "jul": 7, "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12,
+    "dec": 12,
+}
+_NUMBER_WORDS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11,
+    "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+    "seventy": 70, "eighty": 80, "ninety": 90, "hundred": 100,
+    "thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000,
+    "first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+    "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+}
+_UNIT_ALIASES = {
+    "kilometer": "length_km", "kilometers": "length_km",
+    "kilometre": "length_km", "kilometres": "length_km", "km": "length_km",
+    "mile": "length_mi", "miles": "length_mi", "mi": "length_mi",
+    "meter": "length_m", "meters": "length_m", "metre": "length_m",
+    "metres": "length_m", "m": "length_m",
+    "centimeter": "length_cm", "centimeters": "length_cm",
+    "centimetre": "length_cm", "centimetres": "length_cm", "cm": "length_cm",
+    "millimeter": "length_mm", "millimeters": "length_mm",
+    "millimetre": "length_mm", "millimetres": "length_mm", "mm": "length_mm",
+    "kilogram": "mass_kg", "kilograms": "mass_kg", "kg": "mass_kg",
+    "gram": "mass_g", "grams": "mass_g", "g": "mass_g",
+    "milligram": "mass_mg", "milligrams": "mass_mg", "mg": "mass_mg",
+    "pound": "mass_lb", "pounds": "mass_lb", "lb": "mass_lb", "lbs": "mass_lb",
+    "ounce": "mass_oz", "ounces": "mass_oz", "oz": "mass_oz",
+    "liter": "volume_l", "liters": "volume_l", "litre": "volume_l",
+    "litres": "volume_l", "l": "volume_l", "milliliter": "volume_ml",
+    "milliliters": "volume_ml", "millilitre": "volume_ml",
+    "millilitres": "volume_ml", "ml": "volume_ml",
+    "celsius": "temperature_c", "°c": "temperature_c",
+    "fahrenheit": "temperature_f", "°f": "temperature_f",
+    "percent": "ratio_percent", "%": "ratio_percent",
+    "second": "time_s", "seconds": "time_s", "sec": "time_s", "secs": "time_s",
+    "minute": "time_min", "minutes": "time_min", "min": "time_min",
+    "mins": "time_min", "hour": "time_h", "hours": "time_h", "hr": "time_h",
+    "hrs": "time_h", "day": "time_day", "days": "time_day",
+    "week": "time_week", "weeks": "time_week", "year": "time_year",
+    "years": "time_year", "usd": "currency_usd", "dollar": "currency_usd",
+    "dollars": "currency_usd", "inr": "currency_inr", "rupee": "currency_inr",
+    "rupees": "currency_inr", "eur": "currency_eur", "euro": "currency_eur",
+    "euros": "currency_eur",
+}
+_UNIT_RE = re.compile(
+    r"(?<![a-z])(?:kilometers?|kilometres?|km|miles?|mi|meters?|metres?|"
+    r"centimeters?|centimetres?|cm|millimeters?|millimetres?|mm|"
+    r"kilograms?|kg|milligrams?|mg|grams?|g|pounds?|lbs?|ounces?|oz|"
+    r"liters?|litres?|ml|celsius|fahrenheit|°c|°f|percent|%|"
+    r"seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|years?|"
+    r"usd|dollars?|inr|rupees?|eur|euros?)(?![a-z])",
+    re.IGNORECASE,
+)
+_AMBIGUOUS_UNIT_RE = re.compile(r"\d\s*(m|s|in|l)\b", re.IGNORECASE)
+_NEGATION_RE = re.compile(
+    r"\b(?:not|no|never|without|cannot|can't|cant|"
+    r"don't|dont|doesn't|doesnt|didn't|didnt|"
+    r"isn't|isnt|aren't|arent|wasn't|wasnt|"
+    r"weren't|werent|won't|wont|wouldn't|wouldnt|"
+    r"shouldn't|shouldnt|couldn't|couldnt|"
+    r"neither|nor|exclude|excluding|avoid|except)\b",
+    re.IGNORECASE,
+)
+_ENTITY_STOPWORDS = {
+    "a", "an", "and", "are", "at", "can", "calculate", "could", "define",
+    "describe", "do", "does", "explain", "find", "for", "give", "help",
+    "how", "i", "is", "it", "let", "list", "me", "my", "name", "on",
+    "please", "provide", "return", "show", "should", "summarize", "tell",
+    "the", "translate", "what", "when", "where", "which", "who", "why",
+    "would", "write",
+}
+_CONTENT_STOPWORDS = _ENTITY_STOPWORDS | {
+    "about", "after", "also", "as", "before", "by", "from", "into", "of",
+    "or", "than", "that", "these", "this", "those", "to", "use", "using",
+    "with", "without",
+}
+
+
+class SemanticMatchVerifier:
+    VERSION = "m6-v1"
+    MIN_ANCHOR_OVERLAP = 0.80
+
+    @classmethod
+    def metadata_for(cls, text: str) -> dict[str, Any]:
+        features = _semantic_features(text)
+        return {
+            "version": cls.VERSION,
+            "normalized_hash": _feature_hash("prompt", features["normalized"]),
+            **{
+                name: sorted(_feature_hash(name, item) for item in values)
+                for name, values in features.items()
+                if name != "normalized"
+            },
+        }
+
+    @classmethod
+    def verify(
+        cls, incoming_text: str, stored_metadata: dict[str, Any] | None
+    ) -> SemanticMatchResult:
+        if not isinstance(stored_metadata, dict) or stored_metadata.get("version") != cls.VERSION:
+            return SemanticMatchResult(False, "verification_metadata_unavailable")
+
+        incoming = cls.metadata_for(incoming_text)
+        if incoming["normalized_hash"] == stored_metadata.get("normalized_hash"):
+            return SemanticMatchResult(True, "exact_match", exact_match=True)
+
+        for feature, reason in (
+            ("entities", "entity_conflict"),
+            ("dates", "date_conflict"),
+            ("numbers", "number_conflict"),
+            ("units", "unit_conflict"),
+            ("negations", "negation_conflict"),
+        ):
+            if feature == "numbers":
+                current = sorted(incoming.get(feature, ()))
+                stored = sorted(stored_metadata.get(feature, ()))
+            else:
+                current = set(incoming.get(feature, ()))
+                stored = set(stored_metadata.get(feature, ()))
+            if current != stored and (current or stored):
+                return SemanticMatchResult(False, reason)
+
+        current_anchors = set(incoming.get("anchors", ()))
+        stored_anchors = set(stored_metadata.get("anchors", ()))
+        overlap = len(current_anchors & stored_anchors) / max(
+            1, min(len(current_anchors), len(stored_anchors))
+        )
+        if not current_anchors or not stored_anchors or overlap < cls.MIN_ANCHOR_OVERLAP:
+            return SemanticMatchResult(False, "insufficient_shared_context")
+        return SemanticMatchResult(True, "compatible_paraphrase")
+
+
+def _feature_hash(feature: str, value: str) -> str:
+    return hashlib.sha256(f"{feature}:{value}".encode("utf-8")).hexdigest()
+
+
+def _normalize_prompt(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).casefold()
+    return " ".join(re.findall(r"[\w]+", normalized, flags=re.UNICODE))
+
+
+def _normalize_numeric(value: str) -> str:
+    is_percent = value.endswith("%")
+    numeric = value[:-1] if is_percent else value
+    normalized = format(Decimal(numeric.replace(",", "")).normalize(), "f")
+    return f"{normalized}%" if is_percent else normalized
+
+
+def _extract_numbers(text: str) -> list[str]:
+    values = [_normalize_numeric(match.group()) for match in _NUMBER_RE.finditer(text)]
+    tokens = [match.group().casefold() for match in _WORD_RE.finditer(text)]
+    index = 0
+    while index < len(tokens):
+        if tokens[index] not in _NUMBER_WORDS:
+            index += 1
+            continue
+        total = 0
+        current = 0
+        consumed = False
+        while index < len(tokens):
+            word = tokens[index]
+            if word == "and" and consumed and index + 1 < len(tokens) and tokens[index + 1] in _NUMBER_WORDS:
+                index += 1
+                continue
+            value = _NUMBER_WORDS.get(word)
+            if value is None:
+                break
+            consumed = True
+            index += 1
+            if value == 100:
+                current = max(current, 1) * value
+            elif value >= 1_000:
+                total += max(current, 1) * value
+                current = 0
+            else:
+                current += value
+        if consumed:
+            values.append(str(total + current))
+    return values
+
+
+def _extract_dates(text: str) -> set[str]:
+    dates = {
+        re.sub(r"\s+", "", match.group().casefold())
+        for match in _DATE_RE.finditer(text)
+    }
+    words = [match.group().casefold() for match in _WORD_RE.finditer(text)]
+    dates.update(f"month:{_MONTHS[word]}" for word in words if word in _MONTHS)
+    return dates
+
+
+def _extract_entities(text: str) -> set[str]:
+    entities = {
+        _canonical_entity(match.group())
+        for match in _ENTITY_RE.finditer(text)
+        if match.group().casefold() not in _ENTITY_STOPWORDS
+        and match.group().casefold() not in _MONTHS
+    }
+    entities.update(
+        _canonical_entity(match.group(1))
+        for match in re.finditer(r"\b([a-z][a-z'-]+)['’]s\b", text, re.IGNORECASE)
+        if match.group(1).casefold() not in _ENTITY_STOPWORDS
+    )
+    entities.update(
+        match.group(1).casefold()
+        for match in re.finditer(
+            r"\b(?:of|in|from|near|about|around|within|outside)\s+"
+            r"(?:the\s+|a\s+|an\s+)?([a-z][a-z'-]+)\b",
+            text,
+            re.IGNORECASE,
+        )
+        if match.group(1).casefold() not in _ENTITY_STOPWORDS
+        and match.group(1).casefold() not in _MONTHS
+        and not match.group(1).isdigit()
+    )
+    return entities
+
+
+def _canonical_entity(value: str) -> str:
+    normalized = value.casefold().replace("’", "'")
+    return normalized[:-2] if normalized.endswith("'s") else normalized
+
+
+def _extract_units(text: str) -> set[str]:
+    units = {
+        _UNIT_ALIASES[match.group().casefold()]
+        for match in _UNIT_RE.finditer(text)
+        if match.group().casefold() in _UNIT_ALIASES
+    }
+    units.update(
+        _UNIT_ALIASES[match.group(1).casefold()]
+        for match in _AMBIGUOUS_UNIT_RE.finditer(text)
+        if match.group(1).casefold() in _UNIT_ALIASES
+    )
+    return units
+
+
+def _semantic_features(text: str) -> dict[str, Any]:
+    normalized = _normalize_prompt(text)
+    entities = _extract_entities(text)
+    numbers = _extract_numbers(text)
+    dates = _extract_dates(text)
+    units = _extract_units(text)
+    negations = {str(len(_NEGATION_RE.findall(re.sub(r"\bnot only\b", "", text, flags=re.I))))}
+    excluded = (
+        _CONTENT_STOPWORDS
+        | entities
+        | set(numbers)
+        | dates
+        | units
+        | set(_NUMBER_WORDS)
+        | set(_MONTHS)
+        | set(_UNIT_ALIASES)
+    )
+    anchors = {
+        token.casefold()
+        for token in _WORD_RE.findall(text)
+        if token.casefold() not in excluded
+    }
+    return {
+        "normalized": normalized,
+        "entities": entities,
+        "numbers": numbers,
+        "dates": dates,
+        "units": units,
+        "negations": negations,
+        "anchors": anchors,
+    }
 
 
 class CacheEligibility:
@@ -271,7 +561,11 @@ class SemanticCacheRepository:
                 if session.bind.dialect.name == "postgresql":
                     distance = SemanticCacheEntry.embedding.cosine_distance(embedding)
                     result = await session.execute(
-                        select(SemanticCacheEntry.cached_response, distance.label("distance"))
+                        select(
+                            SemanticCacheEntry.cached_response,
+                            SemanticCacheEntry.verification_metadata,
+                            distance.label("distance"),
+                        )
                         .where(*filters)
                         .order_by(distance)
                         .limit(1)
@@ -287,7 +581,15 @@ class SemanticCacheRepository:
                     similarity = min(1.0, max(-1.0, similarity))
                     if similarity < self._settings.gateway_semantic_cache_threshold:
                         return CacheLookup(None, similarity)
-                    return CacheLookup(dict(row.cached_response), similarity)
+                    return CacheLookup(
+                        dict(row.cached_response),
+                        similarity,
+                        (
+                            dict(row.verification_metadata)
+                            if isinstance(row.verification_metadata, dict)
+                            else None
+                        ),
+                    )
 
                 result = await session.scalars(
                     select(SemanticCacheEntry).where(*filters)
@@ -306,7 +608,15 @@ class SemanticCacheRepository:
                     or best_similarity < self._settings.gateway_semantic_cache_threshold
                 ):
                     return CacheLookup(None, best_similarity)
-                return CacheLookup(dict(best.cached_response), best_similarity)
+                return CacheLookup(
+                    dict(best.cached_response),
+                    best_similarity,
+                    (
+                        dict(best.verification_metadata)
+                        if isinstance(best.verification_metadata, dict)
+                        else None
+                    ),
+                )
         except SQLAlchemyError as exc:
             raise CacheUnavailable("Semantic cache lookup failed") from exc
 
@@ -329,6 +639,9 @@ class SemanticCacheRepository:
                         routing_policy=request.routing_policy,
                         system_instruction=request.system_instruction,
                         generation_params=request.generation_params,
+                        verification_metadata=SemanticMatchVerifier.metadata_for(
+                            request.user_text
+                        ),
                         cached_response=response,
                         created_at=now,
                         expires_at=now
@@ -350,6 +663,7 @@ class SemanticCacheRepository:
             SemanticCacheEntry.routing_policy == request.routing_policy,
             SemanticCacheEntry.system_instruction == request.system_instruction,
             SemanticCacheEntry.generation_params == request.generation_params,
+            SemanticCacheEntry.verification_metadata.is_not(None),
             SemanticCacheEntry.embedding_model == self._settings.gemini_embedding_model,
             SemanticCacheEntry.embedding_dimensions
             == self._settings.gemini_embedding_dimensions,
@@ -362,6 +676,8 @@ class CacheMetrics:
     hits: int = 0
     misses: int = 0
     bypasses: int = 0
+    rejected_semantic_matches: int = 0
+    semantic_match_rejection_reasons: dict[str, int] = field(default_factory=dict)
     total_similarity: float = 0.0
     similarity_samples: int = 0
     total_lookup_ms: float = 0.0
@@ -383,12 +699,22 @@ class CacheMetrics:
     def record_bypass(self) -> None:
         self.bypasses += 1
 
-    def snapshot(self) -> dict[str, float | int]:
+    def record_rejected_semantic_match(self, reason: str) -> None:
+        self.rejected_semantic_matches += 1
+        self.semantic_match_rejection_reasons[reason] = (
+            self.semantic_match_rejection_reasons.get(reason, 0) + 1
+        )
+
+    def snapshot(self) -> dict[str, Any]:
         lookups = self.hits + self.misses
         return {
             "hits": self.hits,
             "misses": self.misses,
             "bypasses": self.bypasses,
+            "rejected_semantic_matches": self.rejected_semantic_matches,
+            "semantic_match_rejection_reasons": dict(
+                self.semantic_match_rejection_reasons
+            ),
             "hit_rate": self.hits / lookups if lookups else 0.0,
             "average_similarity": (
                 self.total_similarity / self.similarity_samples

@@ -77,6 +77,7 @@ from app.semantic_cache import (
     EmbeddingServiceError,
     GeminiEmbeddingService,
     SemanticCacheRepository,
+    SemanticMatchVerifier,
     StreamCacheAccumulator,
     cache_error_log_context,
     cached_stream,
@@ -450,6 +451,7 @@ def create_app(
                 app.state.semantic_cache = SemanticCacheRepository(
                     app.state.session_factory, app_settings
                 )
+                app.state.semantic_match_verifier = SemanticMatchVerifier()
                 app.state.cache_eligibility = CacheEligibility(
                     app_settings.gateway_default_model
                 )
@@ -942,6 +944,26 @@ def create_app(
                                 ) * 1000
                                 cache_similarity = cache_result.similarity
                                 cache_hit_response = cache_result.response
+                                if cache_hit_response is not None:
+                                    match_verification = (
+                                        request.app.state.semantic_match_verifier.verify(
+                                            cache_request.user_text,
+                                            cache_result.verification_metadata,
+                                        )
+                                    )
+                                    if not match_verification.accepted:
+                                        request.app.state.cache_metrics.record_rejected_semantic_match(
+                                            match_verification.reason
+                                        )
+                                        logger.info(
+                                            "Semantic cache match rejected",
+                                            extra={
+                                                "request_id": request_id,
+                                                "team_id": str(auth_result.team_id),
+                                                "reason": match_verification.reason,
+                                            },
+                                        )
+                                        cache_hit_response = None
                                 if cache_hit_response is not None:
                                     cache_hit_response, output_redactions = (
                                         guardrails.redact_response(cache_hit_response)

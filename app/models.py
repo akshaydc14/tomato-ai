@@ -205,6 +205,9 @@ class SemanticCacheEntry(Base):
     generation_params: Mapped[dict[str, Any]] = mapped_column(
         _JSON_DOCUMENT, nullable=False
     )
+    verification_metadata: Mapped[dict[str, Any] | None] = mapped_column(
+        _JSON_DOCUMENT, nullable=True
+    )
     cached_response: Mapped[dict[str, Any]] = mapped_column(
         _JSON_DOCUMENT, nullable=False
     )

@@ -144,7 +144,8 @@ The semantic cache is enabled by default and can be disabled with
 `GATEWAY_SEMANTIC_CACHE_ENABLED=false`. On eligible requests, Tomato AI calls
 Gemini's `embedContent` API using `GEMINI_API_KEY`, searches the pgvector
 column in Neon by cosine distance, and returns a response only when similarity
-meets `GATEWAY_SEMANTIC_CACHE_THRESHOLD` (default `0.95`). Entries expire after
+meets `GATEWAY_SEMANTIC_CACHE_THRESHOLD` (default `0.95`). A candidate must also
+pass a local verification check before its response can be reused. Entries expire after
 `GATEWAY_SEMANTIC_CACHE_TTL_SECONDS` (default `3600`). Configure the embedding
 model and output size with `GEMINI_EMBEDDING_MODEL` and
 `GEMINI_EMBEDDING_DIMENSIONS`; changing either keeps old entries from matching.
@@ -158,6 +159,21 @@ retain RPM enforcement, are marked with `X-Tomato-Cache: HIT`, and omit the
 original generation's usage object because no generation provider was called.
 Misses and bypasses are marked `MISS` and `BYPASS`; cache hits do not set
 `X-Tomato-Provider`.
+
+Semantic hit verification compares hashed compatibility features from the
+stored prompt with the incoming prompt. It rejects conflicts in detected
+entities, numeric values, dates, units, or negation, and requires strong lexical
+anchor overlap for non-exact matches. Exact normalized prompts remain eligible,
+and clear paraphrases that preserve these features can still hit. The
+`rejected_semantic_matches` counter and reason counts are included in cache
+diagnostics. Prompt text is not added to the cache table; only hashes of the
+verification features are stored. Existing cache rows have no verification
+metadata and are deliberately treated as misses until naturally expired.
+
+This is a conservative lexical safeguard, not full natural-language
+understanding: entity/date/unit recognition is heuristic, and valid paraphrases
+with little shared vocabulary may miss. Ambiguous matches are sent through
+normal generation; no extra LLM call is made to verify a cache candidate.
 
 Embedding calls are recorded in `embedding_usage_records`, separately from
 generation-provider attempts in `usage_records`; filtering `usage_records` for
@@ -190,7 +206,8 @@ operations.
 
 Migration `0003_semantic_cache` creates the embedding usage ledger and cache
 table; `0004_embedding_usage_estimates` adds estimate and accounting-basis
-columns. Apply pending migrations with `alembic upgrade head` after configuring
+columns; `0005_semantic_cache_verification` adds nullable verification
+metadata. Apply pending migrations with `alembic upgrade head` after configuring
 `DATABASE_URL` and enabling pgvector in Neon. Historical rows without reported
 tokens are marked `estimated_legacy` when they were successful, but their
 original estimate amounts were not persisted and cannot be reconstructed.

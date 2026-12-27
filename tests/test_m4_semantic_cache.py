@@ -406,6 +406,103 @@ async def test_expired_entries_and_below_threshold_are_misses(settings):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cached_prompt", "incoming_prompt", "expected_hit", "rejection_reason"),
+    [
+        (
+            "Return the capital of Japan and its country",
+            "Return the capital of France and its country",
+            False,
+            "entity_conflict",
+        ),
+        (
+            "return the capital of japan and its country",
+            "return the capital of france and its country",
+            False,
+            "entity_conflict",
+        ),
+        (
+            "What is the distance of 10 km?",
+            "What is the distance of 20 km?",
+            False,
+            "number_conflict",
+        ),
+        (
+            "Did the event happen on March 3, 2024?",
+            "Did the event happen on April 3, 2024?",
+            False,
+            "date_conflict",
+        ),
+        (
+            "What is the weight of 5 kg?",
+            "What is the weight of 5 lb?",
+            False,
+            "unit_conflict",
+        ),
+        (
+            "Explain how to use this feature.",
+            "Explain how not to use this feature.",
+            False,
+            "negation_conflict",
+        ),
+        (
+            "What is the capital of France?",
+            "Which city is France's capital?",
+            True,
+            None,
+        ),
+    ],
+)
+async def test_semantic_hit_verification_rejects_conflicts_and_keeps_paraphrases(
+    settings, cached_prompt, incoming_prompt, expected_hit, rejection_reason
+):
+    handler, generation_calls, _ = api_handler(
+        vector_for_text=lambda _text: (1.0, 0.0, 0.0)
+    )
+    settings.gateway_semantic_cache_threshold = 0.80
+    app, context, client = await open_gateway(settings, handler)
+    try:
+        first = await send_completion(client, text=cached_prompt)
+        second = await send_completion(client, text=incoming_prompt)
+        assert first.headers["x-tomato-cache"] == "MISS"
+        assert second.headers["x-tomato-cache"] == (
+            "HIT" if expected_hit else "MISS"
+        )
+        assert len(generation_calls) == (1 if expected_hit else 2)
+        assert app.state.cache_metrics.rejected_semantic_matches == (
+            0 if expected_hit else 1
+        )
+        if rejection_reason is not None:
+            assert (
+                app.state.cache_metrics.semantic_match_rejection_reasons[
+                    rejection_reason
+                ]
+                == 1
+            )
+    finally:
+        await close_gateway(context, client)
+
+
+@pytest.mark.asyncio
+async def test_cache_entries_without_verification_metadata_are_never_hits(settings):
+    handler, generation_calls, _ = api_handler()
+    app, context, client = await open_gateway(settings, handler)
+    try:
+        first = await send_completion(client)
+        assert first.headers["x-tomato-cache"] == "MISS"
+        async with app.state.session_factory() as session:
+            entry = await session.scalar(select(SemanticCacheEntry))
+            entry.verification_metadata = None
+            await session.commit()
+        second = await send_completion(client)
+        assert second.headers["x-tomato-cache"] == "MISS"
+        assert len(generation_calls) == 2
+        assert app.state.cache_metrics.rejected_semantic_matches == 1
+    finally:
+        await close_gateway(context, client)
+
+
+@pytest.mark.asyncio
 async def test_ineligible_tools_and_multiturn_requests_bypass_cache(settings):
     handler, generation_calls, embedding_calls = api_handler()
     app, context, client = await open_gateway(settings, handler)
