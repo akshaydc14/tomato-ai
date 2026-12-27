@@ -245,6 +245,120 @@ so operators should not treat redaction as a substitute for data minimization
 or access controls. No additional environment variables are required; these
 guardrails are enabled by default.
 
+## Prompt registry and evaluation (M6)
+
+Named prompts are scoped to the authenticated team. Creating a prompt creates
+its first immutable version; adding a version never edits an existing version.
+The active version is resolved from PostgreSQL for each completion, so
+promotion takes effect without restarting the gateway. Templates accept only
+`{{variable_name}}` placeholders and JSON scalar values. Missing or extra
+variables are rejected; templates are rendered by literal substitution, never
+evaluated as code. Rendered prompt content goes through the existing M5 topic
+and PII guardrails before cache lookup or inference.
+
+Authenticated prompt APIs:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/api/prompts` | Create a prompt and its initial active version |
+| `GET` | `/api/prompts` | List the caller's team prompts |
+| `GET` | `/api/prompts/{name}` | Retrieve a team's prompt and active version |
+| `POST` | `/api/prompts/{name}/versions` | Add an immutable version |
+| `GET` | `/api/prompts/{name}/versions` | List versions |
+| `POST` | `/api/prompts/{name}/promote` | Promote an evaluated version atomically |
+| `GET` | `/api/prompts/{name}/promotions` | List promotion history |
+
+Completion requests may replace or augment `messages` using
+`prompt_name`, optional `prompt_version`, and `prompt_variables`. If no version
+is specified, the currently active version is loaded for each request.
+Prompt-only calls may omit `messages`.
+
+Evaluation APIs and the background worker are enabled only when
+`GATEWAY_EVAL_ENABLED=true`. They provide team-scoped datasets, asynchronous
+jobs, per-example results, and aggregated accuracy, p50/p95 latency, token, and
+INR-cost metrics. A job compares exactly two prompt versions across exactly two
+registered models on the same dataset. Evaluation bypasses semantic-cache
+lookup and storage and restricts routing to the selected model, so cross-model
+fallback cannot undermine the comparison. Requests still pass through topic
+guardrails, RPM enforcement, budget reservation, provider retries, and usage
+accounting. The deterministic scorer applies Unicode NFKC normalization,
+case-folding, and whitespace/token normalization before exact comparison.
+When a per-key RPM check rejects a case, the worker waits asynchronously for
+the limiter's `Retry-After` interval and retries admission before performing
+inference. It does not reserve budget, call a provider, or write usage while
+waiting. `GATEWAY_EVAL_RATE_LIMIT_DEADLINE_SECONDS` bounds that wait per
+example (default 300 seconds, maximum 3600); if the window does not open in
+time, the example is recorded with `rpm_limit_exceeded`. Completed jobs have
+status `completed`; jobs with per-example failures have status `partial`, and
+job and prompt/model metrics report `successful_count` and `failed_count`
+alongside accuracy. Worker-level failures remain `failed`.
+
+Apply the M6 database migration after the preceding migrations:
+
+```powershell
+python -m pip install -e .
+alembic upgrade head
+```
+
+For a local demonstration, configure `.env`, set `GATEWAY_EVAL_ENABLED=true`,
+start the gateway, and run the following from the repository root in
+PowerShell. Use a team API key (for example, one created by the gated
+`POST /api/eval/team` endpoint), and ensure at least two models are registered
+in `GATEWAY_MODEL_METADATA_JSON`.
+
+```powershell
+$base = "http://127.0.0.1:8000"
+$headers = @{ Authorization = "Bearer $env:TOMATO_API_KEY" }
+$sample = Get-Content .\examples\refund-evaluation.json -Raw | ConvertFrom-Json
+$jsonHeaders = $headers.Clone()
+$jsonHeaders["Content-Type"] = "application/json"
+
+$promptBody = @{
+  name = $sample.prompt.name
+  template = $sample.prompt.template
+} | ConvertTo-Json -Depth 20
+Invoke-RestMethod -Method Post -Uri "$base/api/prompts" -Headers $jsonHeaders -Body $promptBody
+
+$versionBody = @{ template = $sample.version.template } | ConvertTo-Json
+Invoke-RestMethod -Method Post -Uri "$base/api/prompts/$($sample.prompt.name)/versions" -Headers $jsonHeaders -Body $versionBody
+
+$datasetBody = $sample.dataset | ConvertTo-Json -Depth 20
+$dataset = Invoke-RestMethod -Method Post -Uri "$base/api/eval/datasets" -Headers $jsonHeaders -Body $datasetBody
+$models = (Invoke-RestMethod -Method Get -Uri "$base/api/eval/models" -Headers $headers).models
+$jobBody = @{
+  prompt_name = $sample.prompt.name
+  prompt_versions = @(1, 2)
+  dataset_id = $dataset.id
+  models = @($models[0].id, $models[1].id)
+} | ConvertTo-Json -Depth 10
+$job = Invoke-RestMethod -Method Post -Uri "$base/api/eval/jobs" -Headers $jsonHeaders -Body $jobBody
+
+do {
+  Start-Sleep -Seconds 1
+  $result = Invoke-RestMethod -Method Get -Uri "$base/api/eval/jobs/$($job.id)" -Headers $headers
+} while ($result.status -in @("queued", "running"))
+$result.metrics | Format-Table
+$result.results | Format-Table prompt_version, model, expected_output, actual_output, correct, cost_inr
+
+# Promotion is allowed only after the selected version has evaluation results.
+Invoke-RestMethod -Method Post -Uri "$base/api/prompts/$($sample.prompt.name)/promote" -Headers $jsonHeaders -Body (@{ version = 2 } | ConvertTo-Json)
+```
+
+Revision `0006_prompt_registry_evaluations` creates prompt/version and
+promotion history tables, datasets/examples, and persistent evaluation
+jobs/results. Revision `0007_eval_rpm_retry` allows the
+`partial` job state. PostgreSQL triggers protect prompt versions from direct
+`UPDATE`/`DELETE`; SQLite migration triggers support local migration testing.
+Use the existing model catalog override to register the models you want
+compared; the evaluation rate-limit retry deadline is configurable separately.
+
+The worker currently runs in-process as a single worker per gateway instance.
+Jobs and results persist and queued/running jobs are recovered at startup, but
+multiple gateway instances do not coordinate job claims; run one instance when
+evaluation is enabled until a distributed queue/lease mechanism is introduced.
+Evaluation cases are executed sequentially, consume an RPM slot each, and
+cannot force the provider to return deterministic or correct outputs.
+
 ## Tests
 
 Run the offline suite (no provider credentials or external API calls needed):
@@ -283,6 +397,7 @@ Configure these Render environment variables:
 | `GATEWAY_EMBEDDING_INPUT_PRICE_PER_MILLION_USD` | No | Configured Gemini embedding input price assumption. |
 | `GATEWAY_TIMEOUT_SECONDS` | No | Upstream HTTP timeout. |
 | `GATEWAY_EVAL_ENABLED` | No | Set `false` in production unless evaluation endpoints/chaos testing are required. |
+| `GATEWAY_EVAL_RATE_LIMIT_DEADLINE_SECONDS` | No | Per-example bounded async wait for an RPM window; defaults to `300`, maximum `3600`. |
 | `GATEWAY_MODEL_METADATA_JSON` | No | Optional JSON model catalog override. |
 | `GATEWAY_MAX_RETRIES` | No | Retries per provider, in addition to the first attempt. |
 | `GATEWAY_RETRY_BASE_SECONDS` | No | Exponential backoff base. |

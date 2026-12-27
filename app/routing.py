@@ -136,8 +136,16 @@ class RoutingService:
         policy: str,
         diagnostics: RoutingDiagnostics,
         chaos_provider: str | None = None,
+        *,
+        allowed_model_ids: set[str] | None = None,
     ) -> CompletionRoute:
         candidates = self.candidates(payload.get("model"), policy, payload)
+        if allowed_model_ids is not None:
+            candidates = [
+                candidate
+                for candidate in candidates
+                if candidate.model_id in allowed_model_ids
+            ]
         if not candidates:
             raise NoEligibleModelsError
 

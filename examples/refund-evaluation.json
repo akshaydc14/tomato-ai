@@ -1,0 +1,36 @@
+{
+  "prompt": {
+    "name": "refund-classifier",
+    "template": "Classify this refund request. Output exactly APPROVE or REVIEW. Approve only when the delivery delay is greater than {{threshold_days}} days. Request: {{reason}}"
+  },
+  "version": {
+    "template": "You are a refund classifier. Return exactly one label: APPROVE or REVIEW. Use APPROVE only if the delivery delay strictly exceeds {{threshold_days}} days; use REVIEW for all other cases. Request: {{reason}}"
+  },
+  "dataset": {
+    "name": "refund-classification-demo",
+    "description": "Small labelled dataset for comparing refund prompt versions.",
+    "examples": [
+      {
+        "input_variables": {
+          "threshold_days": 7,
+          "reason": "My delivery is 10 days late."
+        },
+        "expected_output": "APPROVE"
+      },
+      {
+        "input_variables": {
+          "threshold_days": 7,
+          "reason": "My delivery is 2 days late."
+        },
+        "expected_output": "REVIEW"
+      },
+      {
+        "input_variables": {
+          "threshold_days": 7,
+          "reason": "My package arrived damaged."
+        },
+        "expected_output": "REVIEW"
+      }
+    ]
+  }
+}

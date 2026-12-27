@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     gateway_retry_base_seconds: float = Field(default=0.2, ge=0)
     gateway_retry_max_seconds: float = Field(default=2.0, ge=0)
     gateway_request_deadline_seconds: float = Field(default=60.0, gt=0)
+    gateway_eval_rate_limit_deadline_seconds: float = Field(
+        default=300.0, gt=0, le=3600
+    )
     gateway_circuit_failure_threshold: int = Field(default=3, ge=1)
     gateway_circuit_cooldown_seconds: float = Field(default=30.0, gt=0)
     gateway_circuit_half_open_probes: int = Field(default=1, ge=1)

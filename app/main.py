@@ -19,10 +19,12 @@ from app.auth import (
     TeamAuthContext,
     ensure_legacy_team,
     generate_api_key,
-    resolve_api_key,
 )
+from app.api_auth import authenticate_request
+from app.control_plane import register_control_plane_routes
 from app.config import Settings
 from app.database import create_database_engine
+from app.evaluation import EvaluationWorker
 from app.guardrails import (
     GuardrailMetrics,
     Guardrails,
@@ -49,6 +51,7 @@ from app.routing import (
     StreamRoute,
 )
 from app.models import ApiKey, Team
+from app.prompting import TemplateError, render_template, resolve_prompt
 from app.rate_limiting import (
     RateLimitUnavailable,
     RateLimiter,
@@ -87,28 +90,7 @@ logger = logging.getLogger(__name__)
 
 
 async def _authenticate_request(request: Request) -> TeamAuthContext | JSONResponse:
-    authorization = request.headers.get("authorization", "")
-    auth_parts = authorization.split(None, 1)
-    if len(auth_parts) != 2 or auth_parts[0].lower() != "bearer" or not auth_parts[1].strip():
-        return JSONResponse(
-            status_code=401,
-            content=_openai_error(
-                "Invalid or missing API key", "authentication_error", "invalid_api_key"
-            ),
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    context = await resolve_api_key(request.app.state.session_factory, auth_parts[1].strip())
-    if context is None:
-        return JSONResponse(
-            status_code=401,
-            content=_openai_error(
-                "Invalid or inactive API key", "authentication_error", "invalid_api_key"
-            ),
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-    request.state.team_context = context
-    return context
+    return await authenticate_request(request)
 
 
 def _openai_error(message: str, error_type: str, code: Any = None) -> dict[str, Any]:
@@ -428,6 +410,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         logging.basicConfig(level=app_settings.log_level.upper())
+        app.state.settings = app_settings
         engine = create_database_engine(app_settings.database_url)
         app.state.database_engine = engine
         app.state.session_factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -467,11 +450,28 @@ def create_app(
                 app.state.usage_accountant = UsageAccountant(
                     app.state.session_factory, app_settings
                 )
-                yield
+                app.state.evaluation_worker = None
+                if app_settings.gateway_eval_enabled:
+                    app.state.evaluation_worker = EvaluationWorker(
+                        app.state.session_factory,
+                        app_settings,
+                        app.state.model_catalog,
+                        app.state.routing_service,
+                        app.state.rate_limiter,
+                        app.state.usage_accountant,
+                        app.state.guardrails,
+                    )
+                    await app.state.evaluation_worker.start()
+                try:
+                    yield
+                finally:
+                    if app.state.evaluation_worker is not None:
+                        await app.state.evaluation_worker.stop()
         finally:
             await engine.dispose()
 
     app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+    register_control_plane_routes(app)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -564,6 +564,80 @@ def create_app(
             return chaos_provider
 
         payload = completion_request.model_dump(exclude_none=True)
+        prompt_name = payload.pop("prompt_name", None)
+        prompt_version = payload.pop("prompt_version", None)
+        prompt_variables = payload.pop("prompt_variables", None)
+        if prompt_name is not None:
+            if not isinstance(prompt_name, str) or not prompt_name:
+                return JSONResponse(
+                    status_code=400,
+                    content=_openai_error(
+                        "prompt_name must be a non-empty string",
+                        "invalid_request_error",
+                        "invalid_prompt_reference",
+                    ),
+                    headers={"X-Request-ID": request_id},
+                )
+            resolved_prompt = await resolve_prompt(
+                request.app.state.session_factory,
+                auth_result.team_id,
+                prompt_name,
+                prompt_version,
+            )
+            if resolved_prompt is None:
+                return JSONResponse(
+                    status_code=404,
+                    content=_openai_error(
+                        "Registered prompt or version was not found",
+                        "invalid_request_error",
+                        "prompt_not_found",
+                    ),
+                    headers={"X-Request-ID": request_id},
+                )
+            try:
+                rendered_prompt = render_template(
+                    resolved_prompt.version.template, prompt_variables or {}
+                )
+            except TemplateError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content=_openai_error(
+                        str(exc),
+                        "invalid_request_error",
+                        "invalid_prompt_variables",
+                    ),
+                    headers={"X-Request-ID": request_id},
+                )
+            messages = payload.get("messages") or []
+            if messages:
+                payload["messages"] = [
+                    {"role": "system", "content": rendered_prompt},
+                    *messages,
+                ]
+            else:
+                payload["messages"] = [
+                    {"role": "user", "content": rendered_prompt}
+                ]
+        elif prompt_version is not None or prompt_variables is not None:
+            return JSONResponse(
+                status_code=400,
+                content=_openai_error(
+                    "prompt_version and prompt_variables require prompt_name",
+                    "invalid_request_error",
+                    "invalid_prompt_reference",
+                ),
+                headers={"X-Request-ID": request_id},
+            )
+        if not payload.get("messages"):
+            return JSONResponse(
+                status_code=400,
+                content=_openai_error(
+                    "messages are required unless prompt_name is provided",
+                    "invalid_request_error",
+                    "messages_required",
+                ),
+                headers={"X-Request-ID": request_id},
+            )
         guardrails = request.app.state.guardrails
         guardrail_metrics = request.app.state.guardrail_metrics
         try:
