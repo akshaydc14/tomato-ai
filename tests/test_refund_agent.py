@@ -346,7 +346,7 @@ async def test_agent_loop_preserves_tool_metadata_and_requires_confirmation(
         database_path=tmp_path / f"app-{model}.sqlite3",
         gateway_url="https://tomato.test/v1",
         team_api_key="team-demo-key",
-        demo_access_token="",
+        demo_access_token="tomato-demo-2026",
         model=model,
         gateway_transport=httpx.MockTransport(handler),
     )
@@ -360,6 +360,7 @@ async def test_agent_loop_preserves_tool_metadata_and_requires_confirmation(
 
             initial = await client.post(
                 "/api/chat",
+                headers={"X-Refund-Demo-Token": "tomato-demo-2026"},
                 json={
                     "message": (
                         "My headphones order ORD-1001 arrived damaged."
@@ -378,6 +379,7 @@ async def test_agent_loop_preserves_tool_metadata_and_requires_confirmation(
 
             missing_confirmation = await client.post(
                 "/api/chat",
+                headers={"X-Refund-Demo-Token": "tomato-demo-2026"},
                 json={
                     "session_id": session_id,
                     "message": "Yes, go ahead.",
@@ -392,6 +394,7 @@ async def test_agent_loop_preserves_tool_metadata_and_requires_confirmation(
 
             confirmed = await client.post(
                 "/api/chat",
+                headers={"X-Refund-Demo-Token": "tomato-demo-2026"},
                 json={
                     "session_id": session_id,
                     "message": "I confirm the refund for order ORD-1001.",
@@ -409,6 +412,7 @@ async def test_agent_loop_preserves_tool_metadata_and_requires_confirmation(
 
             duplicate = await client.post(
                 "/api/chat",
+                headers={"X-Refund-Demo-Token": "tomato-demo-2026"},
                 json={
                     "session_id": session_id,
                     "message": "Please request the refund again for ORD-1001.",
@@ -426,7 +430,10 @@ async def test_agent_loop_preserves_tool_metadata_and_requires_confirmation(
             assert status_event["tool"] == "get_refund_status"
             assert status_event["result"]["refund_status"] == "initiated"
 
-            orders = await client.get("/api/orders")
+            orders = await client.get(
+                "/api/orders",
+                headers={"X-Refund-Demo-Token": "tomato-demo-2026"},
+            )
             assert orders.status_code == 200
             assert next(
                 order for order in orders.json()
@@ -508,6 +515,34 @@ async def test_demo_access_token_protects_order_and_chat_apis(tmp_path):
     assert hidden_orders.status_code == 401
     assert hidden_chat.status_code == 401
     assert visible_orders.status_code == 200
+
+
+def test_refund_agent_default_token_is_the_public_evaluator_token(monkeypatch):
+    monkeypatch.delenv("TOMATO_REFUND_DEMO_TOKEN", raising=False)
+    settings = RefundAgentSettings(_env_file=None)
+    assert settings.demo_access_token == "tomato-demo-2026"
+
+
+@pytest.mark.asyncio
+async def test_default_public_token_is_required_by_demo_apis(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOMATO_REFUND_DEMO_TOKEN", "tomato-demo-2026")
+    demo = create_app(
+        database_path=tmp_path / "default-token-demo.sqlite3",
+        team_api_key="team-demo-key",
+        demo_access_token="",
+    )
+    async with demo.router.lifespan_context(demo):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=demo), base_url="http://demo.test"
+        ) as client:
+            denied = await client.get("/api/orders")
+            allowed = await client.get(
+                "/api/orders",
+                headers={"X-Refund-Demo-Token": "tomato-demo-2026"},
+            )
+
+    assert denied.status_code == 401
+    assert allowed.status_code == 200
 
 
 @pytest.mark.asyncio
@@ -636,7 +671,7 @@ async def test_refund_agent_calls_existing_gateway_for_each_registered_provider(
         database_path=tmp_path / f"orders-{provider_name}.sqlite3",
         gateway_url="http://gateway.test/v1",
         team_api_key="gateway-team-key",
-        demo_access_token="",
+        demo_access_token="tomato-demo-2026",
         model=model_id,
         gateway_transport=httpx.ASGITransport(app=gateway),
     )
@@ -648,6 +683,7 @@ async def test_refund_agent_calls_existing_gateway_for_each_registered_provider(
             ) as client:
                 response = await client.post(
                     "/api/chat",
+                    headers={"X-Refund-Demo-Token": "tomato-demo-2026"},
                     json={
                         "message": "Show me order ORD-1001."
                     },

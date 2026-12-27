@@ -20,12 +20,13 @@ from examples.refund_agent.orders import OrdersDatabase
 
 _STATIC_DIR = Path(__file__).parent / "static"
 _DEFAULT_DATABASE = Path(__file__).parent / "data" / "refund_orders.sqlite3"
+_PUBLIC_DEMO_ACCESS_TOKEN = "tomato-demo-2026"
 
 
 class RefundAgentSettings(BaseSettings):
     gateway_url: str = "http://127.0.0.1:8000/v1"
     team_api_key: str = ""
-    demo_access_token: str = ""
+    demo_access_token: str = _PUBLIC_DEMO_ACCESS_TOKEN
     agent_model: str = "auto"
     refund_db_path: Path = _DEFAULT_DATABASE
     gateway_timeout_seconds: float = Field(default=60.0, gt=0)
@@ -68,7 +69,7 @@ def create_app(
         demo_access_token
         if demo_access_token is not None
         else configured.demo_access_token
-    )
+    ) or _PUBLIC_DEMO_ACCESS_TOKEN
     timeout = configured.gateway_timeout_seconds
 
     @asynccontextmanager

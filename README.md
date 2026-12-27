@@ -57,7 +57,7 @@ schema defaults: 60 RPM, the default budget, no blocked topics, and the
 `{"providers":["groq","gemini"]}`. Keep evaluation endpoints disabled in
 production unless they are intentionally needed.
 
-## Evaluator access
+## Test Logins and Evaluator Access
 
 The supplied gateway deployment URL is
 <https://tomato-ai-hvkt.onrender.com>. To create a temporary team key for
@@ -88,6 +88,45 @@ Invoke-RestMethod -Method Post `
   -Body '{"model":"auto","messages":[{"role":"user","content":"Reply with READY"}]}'
 ```
 
+### Refund-agent public demo
+
+- **Hosted app:** <https://tomato-refund-agent-ln4u.onrender.com>
+- **Public demo access token:** `tomato-demo-2026`
+
+The demo token is intentionally public for evaluator access. It is not a
+provider credential and is not the gateway team API key. The refund app uses
+the token for its UI/API access check; the gateway API key remains server-side
+in the refund service's Render environment. Private Groq/Gemini provider
+credentials belong only in the gateway service environment and must never be
+copied into this README or the refund app.
+
+**Deployment action required:** on 2026-12-27, the hosted `/api/orders`
+returned HTTP 200 both without a token and with the public token. The live
+Render service therefore does not currently enforce the token. Set
+`TOMATO_REFUND_DEMO_TOKEN=tomato-demo-2026` in the refund-agent Render service
+and redeploy before evaluator access; then verify that `/api/orders` returns
+401 without the header and 200 with it. The checked-in app now defaults to this
+token and does not disable authentication for an empty setting.
+
+The refund application uses a dedicated gateway team. While
+`GATEWAY_EVAL_ENABLED=true` on the gateway, create that team once with limited
+RPM, INR and token budgets:
+
+```powershell
+$gateway = "https://tomato-ai-hvkt.onrender.com"
+$refundTeam = Invoke-RestMethod -Method Post `
+  -Uri "$gateway/api/eval/team" `
+  -ContentType "application/json" `
+  -Body '{"rpm":10,"budget_inr":25,"token_budget":100000}'
+# Store this returned key as TOMATO_TEAM_API_KEY in the refund-agent Render service.
+# Do not print it, commit it, or use a general evaluator team's key here.
+```
+
+All orders and refunds are simulated in the demo database; no real commerce,
+payment processor, or customer account is contacted. The gateway team limits
+bound inference spend and request rate, while the public demo token only gates
+the reference app's HTTP endpoints.
+
 `GET /api/eval/providers` returns the provider names accepted by
 `X-Tomato-Chaos: fail-provider=<name>`. To exercise chaos tests, send that
 header on the completion request while evaluation mode remains enabled. Do not
@@ -100,7 +139,7 @@ send real customer data through an evaluation deployment.
 | Gateway | <https://tomato-ai-hvkt.onrender.com> | Supplied deployment URL. On 2026-12-27, the health and root URL checks made while preparing this submission returned HTTP 502; recheck before evaluator use. |
 | Swagger / OpenAPI | <https://tomato-ai-hvkt.onrender.com/docs> and <https://tomato-ai-hvkt.onrender.com/openapi.json> | Routes are provided by FastAPI; live reachability was not confirmed. |
 | Observability dashboard | <https://tomato-ai-hvkt.onrender.com/observability> | Route is implemented; live reachability was not confirmed. |
-| Refund agent | Not supplied | Set `REFUND_AGENT_URL` on the gateway after the separate refund-agent Render service has a real URL. Do not treat the placeholder or local URL as a hosted deployment. |
+| Refund agent | <https://tomato-refund-agent-ln4u.onrender.com> | GET `/health` and `/` returned HTTP 200 on 2026-12-27; unauthenticated `/api/orders` also returned 200, so token enforcement requires the Render update above. Chat inference was not live-tested. |
 
 The verification notes above distinguish code/test evidence from live service
 evidence. The automated test suite does not call real providers or prove that
@@ -549,7 +588,7 @@ Run it locally after starting the gateway:
 ```powershell
 $env:TOMATO_GATEWAY_URL = "http://127.0.0.1:8000/v1"
 $env:TOMATO_TEAM_API_KEY = "<team API key>"
-$env:TOMATO_REFUND_DEMO_TOKEN = "<optional local demo password>"
+$env:TOMATO_REFUND_DEMO_TOKEN = "tomato-demo-2026"
 $env:TOMATO_AGENT_MODEL = "auto"
 python -m uvicorn examples.refund_agent.main:app --host 127.0.0.1 --port 8001 --reload
 ```
@@ -573,6 +612,9 @@ refund. Refund initiation uses a SQLite write transaction and persists an
 idempotent refund ID. The chat loop appends each complete assistant tool-call
 message as returned by the gateway, including provider-specific fields such as
 Gemini thought signatures, before appending tool results.
+All sample orders, eligibility decisions, refund IDs, and refund status changes
+are simulated in the demo database; no real customer, order, or payment system
+is contacted.
 
 For a $0 hosted demo, create a separate Render **Free** web service from the
 same repository, if the account has free-service capacity:
@@ -583,16 +625,30 @@ Start command: python -m uvicorn examples.refund_agent.main:app --host 0.0.0.0 -
 Health check: /health
 ```
 
-Set `TOMATO_GATEWAY_URL` to the existing gateway's public `/v1` URL, keep
-`TOMATO_TEAM_API_KEY` as a secret environment variable, set a strong
-`TOMATO_REFUND_DEMO_TOKEN`, and set `TOMATO_AGENT_MODEL` to `auto` or a
-registered model. Enter the demo access token in the UI; it is kept in page
-memory and is not the gateway team key. This reuses the existing gateway,
-Neon, and Upstash services and requires no paid hosting plan. Render's free
-filesystem is ephemeral, however: the SQLite demo database can reset on
-redeploy or instance replacement. Use the local SQLite setup when persistent
-demo state across deployments is required. The hosted demo sleeps with the
-free service and shares that service's free-tier quota.
+Set `TOMATO_GATEWAY_URL` to the existing gateway's public `/v1` URL, set
+`TOMATO_TEAM_API_KEY` to the dedicated refund-team key created above, set
+`TOMATO_REFUND_DEMO_TOKEN` to the public value `tomato-demo-2026`, and set
+`TOMATO_AGENT_MODEL` to `auto` or a registered model. The demo token is public
+and distinct from both the private provider credentials and the gateway team
+key. Configure `TOMATO_GATEWAY_URL=https://tomato-ai-hvkt.onrender.com/v1`.
+On the gateway service, set `REFUND_AGENT_URL` to
+`https://tomato-refund-agent-ln4u.onrender.com` so the landing page links to
+the app. These settings reuse the existing gateway, Neon, and Upstash services
+and require no paid hosting plan. Render's free filesystem is ephemeral,
+however: the SQLite demo database can reset on redeploy or instance
+replacement. Use the local SQLite setup when persistent demo state across
+deployments is required. The hosted demo sleeps with the free service and
+shares that service's free-tier quota.
+
+Render environment settings to verify/update:
+
+- **Gateway service:** `REFUND_AGENT_URL=https://tomato-refund-agent-ln4u.onrender.com`.
+  Keep `GATEWAY_EVAL_ENABLED=true` while creating the dedicated team and while
+  evaluator chaos hooks are needed.
+- **Refund-agent service:** `TOMATO_GATEWAY_URL=https://tomato-ai-hvkt.onrender.com/v1`,
+  `TOMATO_TEAM_API_KEY=<dedicated team key>`,
+  `TOMATO_REFUND_DEMO_TOKEN=tomato-demo-2026`, and
+  `TOMATO_AGENT_MODEL=auto`.
 
 ## Tests
 
@@ -605,8 +661,8 @@ python -m pytest -q
 ```
 
 The checked-in automated suite uses mocked provider and Redis HTTP calls and
-SQLite test databases. On 2026-12-27, the suite passed with 139 tests after the
-landing-page regression tests were added. It does not claim successful live
+SQLite test databases. On 2026-12-27, the full suite passed with 145 tests
+after the evaluator-access regression tests were added. It does not claim successful live
 provider inference. Manually performed configuration, deployment, provider
 tests, or other operator checks should be recorded separately and only when
 actually completed.
@@ -666,10 +722,10 @@ Configure these Render environment variables:
 | `LOG_LEVEL` | No | Application log level. |
 | `TOMATO_GATEWAY_URL` | Refund demo | Public gateway origin or `/v1` API base, set on the separate refund-demo service. |
 | `TOMATO_TEAM_API_KEY` | Refund demo | Team credential used server-side to call Tomato AI; never put it in browser code. |
-| `TOMATO_REFUND_DEMO_TOKEN` | Recommended for hosted demo | Shared demo access token required by the refund app's chat and order APIs when configured. |
+| `TOMATO_REFUND_DEMO_TOKEN` | Refund demo | Public evaluator token; set to `tomato-demo-2026`. This is not a private credential. |
 | `TOMATO_AGENT_MODEL` | Refund demo | `auto` or a registered public model ID; defaults to `auto`. |
 | `TOMATO_REFUND_DB_PATH` | Refund demo | SQLite database file path; defaults inside `examples/refund_agent/data`. |
-| `REFUND_AGENT_URL` | Gateway landing page | Public URL of the separately deployed refund-agent service. Leave blank until the real URL is known. |
+| `REFUND_AGENT_URL` | Gateway landing page | Public refund-agent URL: `https://tomato-refund-agent-ln4u.onrender.com`. |
 
 Do not commit `.env` or put provider credentials in source control. Rotate any
 credential that has been exposed.

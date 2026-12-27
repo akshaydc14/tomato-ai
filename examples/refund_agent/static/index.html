@@ -31,8 +31,8 @@
   <h1>Tomato AI Refund Agent</h1>
   <p>All model requests go through the configured Tomato AI gateway. Refund policy checks and writes run in this application.</p>
   <p>
-    <label for="demo-token">Demo access token (only needed when configured by the operator):</label>
-    <input id="demo-token" type="password" autocomplete="off">
+    <label for="demo-token">Public demo access token:</label>
+    <input id="demo-token" type="password" value="tomato-demo-2026" autocomplete="off">
   </p>
   <div class="scenarios" aria-label="Demonstration scenarios">
     <button type="button" data-message="My wireless headphones, order ORD-1001, arrived damaged. Can I request a refund?">Eligible damaged item</button>
@@ -180,6 +180,8 @@
     });
 
     const orderHeaders = {};
+    const initialToken = document.getElementById("demo-token").value;
+    if (initialToken) orderHeaders["X-Refund-Demo-Token"] = initialToken;
     document.getElementById("demo-token").addEventListener("change", () => {
       const token = document.getElementById("demo-token").value;
       if (token) orderHeaders["X-Refund-Demo-Token"] = token;

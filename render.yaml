@@ -21,3 +21,5 @@ services:
         sync: false
       - key: GATEWAY_TRACE_QUEUE_NAME
         value: tomato:request-traces
+      - key: REFUND_AGENT_URL
+        value: https://tomato-refund-agent-ln4u.onrender.com
