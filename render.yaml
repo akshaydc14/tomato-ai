@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: tomato-ai
+    runtime: python
+    plan: free
+    buildCommand: python -m pip install .
+    startCommand: python -m app.render_service
+    healthCheckPath: /health
+    envVars:
+      - key: DATABASE_URL
+        sync: false
+      - key: GATEWAY_API_KEY
+        sync: false
+      - key: GATEWAY_CLIENT_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: UPSTASH_REDIS_REST_URL
+        sync: false
+      - key: UPSTASH_REDIS_REST_TOKEN
+        sync: false
+      - key: GATEWAY_TRACE_QUEUE_NAME
+        value: tomato:request-traces

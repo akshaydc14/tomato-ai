@@ -352,12 +352,12 @@ jobs/results. Revision `0007_eval_rpm_retry` allows the
 Use the existing model catalog override to register the models you want
 compared; the evaluation rate-limit retry deadline is configurable separately.
 
-The worker currently runs in-process as a single worker per gateway instance.
-Jobs and results persist and queued/running jobs are recovered at startup, but
-multiple gateway instances do not coordinate job claims; run one instance when
-evaluation is enabled until a distributed queue/lease mechanism is introduced.
-Evaluation cases are executed sequentially, consume an RPM slot each, and
-cannot force the provider to return deterministic or correct outputs.
+The evaluation worker currently runs in-process as a single worker per gateway
+instance. Jobs and results persist and queued/running jobs are recovered at
+startup, but multiple gateway instances do not coordinate job claims; run one
+instance when evaluation is enabled until a distributed queue/lease mechanism
+is introduced. Evaluation cases are executed sequentially, consume an RPM slot
+each, and cannot force the provider to return deterministic or correct outputs.
 
 ## Observability and trace worker (M7)
 
@@ -411,15 +411,46 @@ Run the independent worker locally from the repository root with the same
 python -m app.trace_worker
 ```
 
-For Render, create a separate **Background Worker** service using the same
-repository, build command, and environment variables as the gateway; set its
-start command to `python -m app.trace_worker`. Apply migrations through the
-gateway's pre-deploy command (`alembic upgrade head`), not by starting a
-migration from each worker instance. Run one trace worker instance: processing
-recovery is designed for a single consumer, and there is no distributed lease
-or multi-consumer recovery coordination yet. The publisher buffer is volatile
-until a Redis publish succeeds; increasing its size reduces burst drops but
-does not make the pre-publish buffer durable.
+### Single free Render web service
+
+The repository's [render.yaml](./render.yaml) defines a free web service. When
+creating it from the Blueprint, provide the secret values for `DATABASE_URL`,
+`GATEWAY_API_KEY`, `GATEWAY_CLIENT_API_KEY`, `GEMINI_API_KEY`, and the two
+Upstash REST credentials. The gateway and worker inherit the same environment,
+including `GATEWAY_TRACE_QUEUE_NAME`, so they use the same Redis database and
+queue.
+
+The configured Render start command is:
+
+```text
+python -m app.render_service
+```
+
+The supervisor runs Uvicorn and `app.trace_worker` as separate child processes
+inside the web service. It reads Render's `PORT`, restarts an exited worker
+using capped exponential backoff, and exits nonzero if the gateway exits so
+Render can restart the service. On SIGTERM/SIGINT it signals both children,
+waits up to 30 seconds for graceful shutdown, then terminates any child that
+remains. Child output is inherited by Render's service logs.
+
+Apply `alembic upgrade head` before deploying the service. The worker remains
+independently executable with `python -m app.trace_worker` for a future
+dedicated worker deployment.
+
+This combined setup has important limitations:
+
+- Run exactly one web-service instance. Every replica would start a worker,
+  while processing-list recovery is designed for a single consumer and has no
+  distributed lease coordination.
+- On Render's free plan, service suspension pauses both processes. Redis keeps
+  already-published traces pending until the service wakes; the gateway's
+  in-memory publisher buffer is still volatile until its Redis publish
+  succeeds.
+- The processes share the service's CPU and memory. The supervisor restarts a
+  worker that exits, but does not detect a worker that is alive and stuck.
+- This is process supervision, not independent service health management. A
+  gateway exit restarts both processes through Render; a worker exit alone
+  restarts only that child.
 
 ## Tests
 
