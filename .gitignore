@@ -14,3 +14,4 @@ __pycache__/
 .pytest_cache/
 *.egg-info/
 .vscode/ 
+examples/refund_agent/data/*.sqlite3*

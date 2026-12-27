@@ -452,6 +452,68 @@ This combined setup has important limitations:
   gateway exit restarts both processes through Render; a worker exit alone
   restarts only that child.
 
+## Refund agent reference application (M8)
+
+`examples/refund_agent` is a separate FastAPI demo application. Its only model
+endpoint is the Tomato AI OpenAI-compatible `POST /v1/chat/completions` API;
+it sends the configured team key from the server, never from the browser. Set
+`TOMATO_GATEWAY_URL`, `TOMATO_TEAM_API_KEY`, and `TOMATO_AGENT_MODEL`. The model
+can be `auto` or any model ID registered in the gateway catalog, including
+models routed to Groq or Gemini. Consequently normal gateway routing, budgets,
+guardrails, and traces apply.
+`TOMATO_GATEWAY_URL` may be the gateway origin or an API base ending in `/v1`;
+the reference app normalizes both forms to `/v1/chat/completions`.
+
+Run it locally after starting the gateway:
+
+```powershell
+$env:TOMATO_GATEWAY_URL = "http://127.0.0.1:8000/v1"
+$env:TOMATO_TEAM_API_KEY = "<team API key>"
+$env:TOMATO_REFUND_DEMO_TOKEN = "<optional local demo password>"
+$env:TOMATO_AGENT_MODEL = "auto"
+python -m uvicorn examples.refund_agent.main:app --host 127.0.0.1 --port 8001 --reload
+```
+
+Open `http://127.0.0.1:8001`. The SQLite order database is created at
+`examples/refund_agent/data/refund_orders.sqlite3` and is seeded idempotently;
+override the location with `TOMATO_REFUND_DB_PATH`. The demo scenarios are:
+
+- `ORD-1001`: damaged item delivered within 30 days; click the explicit refund
+  confirmation button before the agent can initiate it.
+- `ORD-1002`: defective item delivered more than 30 days ago; rejected by the
+  deterministic application policy.
+- `ORD-9999`: nonexistent order.
+- After confirming `ORD-1001`, use **Duplicate refund attempt** to demonstrate
+  that the existing refund ID is returned without creating a second refund.
+
+Refund eligibility is determined in application code from the reason category
+and delivery date. The browser's confirmation button posts an explicit,
+order-bound confirmation; the agent's tool arguments alone cannot authorize a
+refund. Refund initiation uses a SQLite write transaction and persists an
+idempotent refund ID. The chat loop appends each complete assistant tool-call
+message as returned by the gateway, including provider-specific fields such as
+Gemini thought signatures, before appending tool results.
+
+For a $0 hosted demo, create a separate Render **Free** web service from the
+same repository, if the account has free-service capacity:
+
+```text
+Build command: pip install .
+Start command: python -m uvicorn examples.refund_agent.main:app --host 0.0.0.0 --port $PORT
+Health check: /health
+```
+
+Set `TOMATO_GATEWAY_URL` to the existing gateway's public `/v1` URL, keep
+`TOMATO_TEAM_API_KEY` as a secret environment variable, set a strong
+`TOMATO_REFUND_DEMO_TOKEN`, and set `TOMATO_AGENT_MODEL` to `auto` or a
+registered model. Enter the demo access token in the UI; it is kept in page
+memory and is not the gateway team key. This reuses the existing gateway,
+Neon, and Upstash services and requires no paid hosting plan. Render's free
+filesystem is ephemeral, however: the SQLite demo database can reset on
+redeploy or instance replacement. Use the local SQLite setup when persistent
+demo state across deployments is required. The hosted demo sleeps with the
+free service and shares that service's free-tier quota.
+
 ## Tests
 
 Run the offline suite (no provider credentials or external API calls needed):
@@ -464,7 +526,8 @@ python -m pytest
 
 - **Build command:** `pip install .`
 - **Pre-deploy command:** `alembic upgrade head`
-- **Start command:** `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- **Start command:** `python -m app.render_service`
+- **Health check:** `/health`
 
 Configure these Render environment variables:
 
@@ -510,6 +573,11 @@ Configure these Render environment variables:
 | `GATEWAY_USD_TO_INR` | No | Configured USD-to-INR conversion factor for cost accounting. |
 | `GATEWAY_BUDGET_MAX_OUTPUT_TOKENS` | No | Default output-token cap/reservation ceiling; default `4096`. |
 | `LOG_LEVEL` | No | Application log level. |
+| `TOMATO_GATEWAY_URL` | Refund demo | Public gateway origin or `/v1` API base, set on the separate refund-demo service. |
+| `TOMATO_TEAM_API_KEY` | Refund demo | Team credential used server-side to call Tomato AI; never put it in browser code. |
+| `TOMATO_REFUND_DEMO_TOKEN` | Recommended for hosted demo | Shared demo access token required by the refund app's chat and order APIs when configured. |
+| `TOMATO_AGENT_MODEL` | Refund demo | `auto` or a registered public model ID; defaults to `auto`. |
+| `TOMATO_REFUND_DB_PATH` | Refund demo | SQLite database file path; defaults inside `examples/refund_agent/data`. |
 
 Do not commit `.env` or put provider credentials in source control. Rotate any
 credential that has been exposed.

@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tomato AI Refund Agent</title>
+  <style>
+    :root { color-scheme: light; font: 15px/1.45 system-ui, sans-serif; color: #18332c; background: #f4f7f4; }
+    body { max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
+    h1, h2 { color: #174f3d; }
+    .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); gap: 1rem; }
+    section { margin: 1rem 0; padding: 1rem; background: white; border: 1px solid #dce7df; border-radius: 10px; }
+    button, input { font: inherit; padding: .6rem; border: 1px solid #a9beb1; border-radius: 6px; }
+    button { color: white; background: #19734f; border: 0; cursor: pointer; }
+    button:disabled { opacity: .55; cursor: wait; }
+    .scenarios, .confirmations { display: flex; flex-wrap: wrap; gap: .5rem; }
+    .scenarios button { color: #174f3d; background: #e5f2e9; }
+    #conversation { min-height: 240px; max-height: 460px; overflow: auto; }
+    .bubble { margin: .5rem 0; padding: .7rem; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .user { background: #e6efff; }
+    .assistant { background: #eef6ed; }
+    form { display: flex; gap: .5rem; }
+    form input { flex: 1; min-width: 0; }
+    .tool { border-top: 1px solid #e2e9e3; padding: .7rem 0; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .4rem 0; }
+    #error { color: #a12a2a; min-height: 1.4rem; }
+    @media (max-width: 760px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h1>Tomato AI Refund Agent</h1>
+  <p>All model requests go through the configured Tomato AI gateway. Refund policy checks and writes run in this application.</p>
+  <p>
+    <label for="demo-token">Demo access token (only needed when configured by the operator):</label>
+    <input id="demo-token" type="password" autocomplete="off">
+  </p>
+  <div class="scenarios" aria-label="Demonstration scenarios">
+    <button type="button" data-message="My wireless headphones, order ORD-1001, arrived damaged. Can I request a refund?">Eligible damaged item</button>
+    <button type="button" data-message="My mixer grinder, order ORD-1002, is defective. Can I request a refund?">Outside 30 days</button>
+    <button type="button" data-message="Can you look up order ORD-9999 and tell me its refund status?">Nonexistent order</button>
+    <button type="button" id="duplicate-scenario">Duplicate refund attempt</button>
+    <button type="button" id="new-chat">New conversation</button>
+  </div>
+  <p id="error" role="status"></p>
+  <div class="layout">
+    <main>
+      <section>
+        <h2>Conversation</h2>
+        <div id="conversation" aria-live="polite"></div>
+        <div id="confirmations" class="confirmations"></div>
+        <form id="chat-form">
+          <input id="message" type="text" maxlength="4000" autocomplete="off" placeholder="Ask about an order…" required>
+          <button id="send" type="submit">Send</button>
+        </form>
+      </section>
+    </main>
+    <aside>
+      <section>
+        <h2>Tool execution</h2>
+        <div id="tools">Tools will appear here as the agent uses them.</div>
+      </section>
+      <section>
+        <h2>Sample orders</h2>
+        <div id="orders">Loading orders…</div>
+      </section>
+    </aside>
+  </div>
+  <script>
+    let sessionId = null;
+    let toolEvents = [];
+    const form = document.getElementById("chat-form");
+    const input = document.getElementById("message");
+    const sendButton = document.getElementById("send");
+    const conversation = document.getElementById("conversation");
+
+    function renderConversation(history) {
+      conversation.replaceChildren();
+      for (const item of history) {
+        const bubble = document.createElement("div");
+        bubble.className = `bubble ${item.role}`;
+        bubble.textContent = item.content;
+        conversation.appendChild(bubble);
+      }
+      conversation.scrollTop = conversation.scrollHeight;
+    }
+
+    function renderTools() {
+      const container = document.getElementById("tools");
+      container.replaceChildren();
+      if (!toolEvents.length) {
+        container.textContent = "Tools will appear here as the agent uses them.";
+        return;
+      }
+      for (const event of toolEvents) {
+        const block = document.createElement("div");
+        block.className = "tool";
+        const title = document.createElement("strong");
+        title.textContent = event.tool;
+        const details = document.createElement("pre");
+        details.textContent = JSON.stringify(
+          { arguments: event.arguments, result: event.result },
+          null,
+          2
+        );
+        block.append(title, details);
+        container.appendChild(block);
+      }
+    }
+
+    function renderConfirmations(orderIds) {
+      const container = document.getElementById("confirmations");
+      container.replaceChildren();
+      for (const orderId of orderIds) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.textContent = `Confirm refund for ${orderId}`;
+        button.addEventListener("click", () => {
+          sendMessage(`I confirm the refund for order ${orderId}.`, orderId);
+        });
+        container.appendChild(button);
+      }
+    }
+
+    async function sendMessage(message, confirmOrderId = null) {
+      document.getElementById("error").textContent = "";
+      sendButton.disabled = true;
+      try {
+        const headers = { "Content-Type": "application/json" };
+        const accessToken = document.getElementById("demo-token").value;
+        if (accessToken) headers["X-Refund-Demo-Token"] = accessToken;
+        const response = await fetch("/api/chat", {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            session_id: sessionId,
+            message,
+            confirm_refund_order_id: confirmOrderId
+          })
+        });
+        const body = await response.json();
+        if (!response.ok) {
+          throw new Error(body.error?.message || `Request failed (HTTP ${response.status})`);
+        }
+        sessionId = body.session_id;
+        toolEvents = body.tool_events;
+        renderConversation(body.history);
+        renderTools();
+        renderConfirmations(body.eligible_order_ids);
+      } catch (error) {
+        document.getElementById("error").textContent =
+          error instanceof Error ? error.message : "Could not reach the refund agent.";
+      } finally {
+        sendButton.disabled = false;
+        input.value = "";
+        input.focus();
+      }
+    }
+
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const message = input.value.trim();
+      if (message) sendMessage(message);
+    });
+
+    document.querySelectorAll("[data-message]").forEach(button => {
+      button.addEventListener("click", () => sendMessage(button.dataset.message));
+    });
+
+    document.getElementById("duplicate-scenario").addEventListener("click", () => {
+      sendMessage("Please try requesting the refund for order ORD-1001 again.");
+    });
+
+    document.getElementById("new-chat").addEventListener("click", () => {
+      sessionId = null;
+      toolEvents = [];
+      renderConversation([]);
+      renderTools();
+      renderConfirmations([]);
+      document.getElementById("error").textContent = "";
+    });
+
+    const orderHeaders = {};
+    document.getElementById("demo-token").addEventListener("change", () => {
+      const token = document.getElementById("demo-token").value;
+      if (token) orderHeaders["X-Refund-Demo-Token"] = token;
+      else delete orderHeaders["X-Refund-Demo-Token"];
+      loadOrders();
+    });
+
+    function loadOrders() {
+      fetch("/api/orders", { headers: orderHeaders })
+      .then(response => response.json())
+      .then(orders => {
+        if (!Array.isArray(orders)) {
+          throw new Error("Order list is unavailable.");
+        }
+        const container = document.getElementById("orders");
+        container.replaceChildren();
+        for (const order of orders) {
+          const item = document.createElement("p");
+          item.textContent = `${order.order_id} · ${order.product_name} · delivered ${order.delivered_at} · ₹${order.payment_amount_inr} · ${order.refund_status}`;
+          container.appendChild(item);
+        }
+      })
+      .catch(() => {
+        document.getElementById("orders").textContent = "Could not load sample orders.";
+      });
+    }
+
+    loadOrders();
+  </script>
+</body>
+</html>
