@@ -35,6 +35,13 @@ class Settings(BaseSettings):
     gateway_eval_rate_limit_deadline_seconds: float = Field(
         default=300.0, gt=0, le=3600
     )
+    gateway_trace_queue_name: str = "tomato:request-traces"
+    gateway_trace_buffer_size: int = Field(default=1000, ge=1, le=100_000)
+    gateway_trace_batch_size: int = Field(default=100, ge=1, le=1000)
+    gateway_trace_publish_retries: int = Field(default=3, ge=0, le=10)
+    gateway_trace_retry_base_seconds: float = Field(default=0.25, ge=0, le=30)
+    gateway_trace_worker_poll_seconds: float = Field(default=1.0, gt=0, le=60)
+    gateway_trace_worker_retry_max_seconds: float = Field(default=30.0, gt=0, le=300)
     gateway_circuit_failure_threshold: int = Field(default=3, ge=1)
     gateway_circuit_cooldown_seconds: float = Field(default=30.0, gt=0)
     gateway_circuit_half_open_probes: int = Field(default=1, ge=1)

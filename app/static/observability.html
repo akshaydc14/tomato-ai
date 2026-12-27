@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tomato AI Observability</title>
+  <style>
+    :root { color-scheme: light; font: 15px/1.45 system-ui, sans-serif; color: #18332c; background: #f4f7f4; }
+    body { max-width: 1200px; margin: 2rem auto; padding: 0 1rem; }
+    h1, h2 { color: #174f3d; }
+    form, section { margin: 1rem 0; padding: 1rem; background: white; border: 1px solid #dce7df; border-radius: 10px; }
+    form { display: flex; flex-wrap: wrap; align-items: end; gap: .8rem; }
+    label { display: grid; gap: .25rem; }
+    input, button { font: inherit; padding: .55rem; border: 1px solid #a9beb1; border-radius: 6px; }
+    input[type=password] { min-width: 18rem; }
+    button { color: white; background: #19734f; border: 0; cursor: pointer; }
+    #error { color: #a12a2a; min-height: 1.4rem; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: .7rem; }
+    .card { padding: .8rem; background: #f2f8f3; border-radius: 8px; }
+    .card strong { display: block; font-size: 1.35rem; }
+    table { width: 100%; border-collapse: collapse; overflow-wrap: anywhere; }
+    th, td { padding: .55rem; text-align: left; border-bottom: 1px solid #e2e9e3; }
+    th { color: #426556; }
+    .scroll { overflow-x: auto; }
+  </style>
+</head>
+<body>
+  <h1>Tomato AI Observability</h1>
+  <form id="filters">
+    <label>Team API key<input id="api-key" type="password" autocomplete="off" required></label>
+    <label>From<input id="start" type="datetime-local"></label>
+    <label>To<input id="end" type="datetime-local"></label>
+    <button type="submit">Refresh</button>
+  </form>
+  <p id="error" role="status"></p>
+  <section>
+    <h2>Metrics</h2>
+    <div id="metrics" class="cards"></div>
+  </section>
+  <section>
+    <h2>Provider breakdown</h2>
+    <div class="scroll"><table><thead><tr><th>Provider</th><th>Requests</th><th>Errors</th><th>Tokens</th><th>INR spend</th></tr></thead><tbody id="providers"></tbody></table></div>
+  </section>
+  <section>
+    <h2>Recent traces</h2>
+    <div class="scroll"><table><thead><tr><th>Time</th><th>Outcome</th><th>Model</th><th>Provider</th><th>Latency ms</th><th>Tokens</th><th>Cache</th><th>Fallback</th><th>Error</th></tr></thead><tbody id="traces"></tbody></table></div>
+  </section>
+  <script>
+    const form = document.getElementById("filters");
+    const localInput = value => {
+      const date = new Date(value);
+      return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    };
+    document.getElementById("start").value = localInput(Date.now() - 86400000);
+    document.getElementById("end").value = localInput(Date.now());
+
+    function addCell(row, value) {
+      const cell = document.createElement("td");
+      cell.textContent = value == null ? "—" : String(value);
+      row.appendChild(cell);
+    }
+
+    function showMetrics(data) {
+      const values = [
+        ["Requests", data.request_volume],
+        ["p50 latency", data.p50_latency_ms == null ? "—" : `${data.p50_latency_ms} ms`],
+        ["p95 latency", data.p95_latency_ms == null ? "—" : `${data.p95_latency_ms} ms`],
+        ["Error rate", `${(data.error_rate * 100).toFixed(1)}%`],
+        ["Token consumption", data.token_consumption],
+        ["INR spend", data.inr_spend],
+        ["Cache hit rate", data.cache_hit_rate == null ? "—" : `${(data.cache_hit_rate * 100).toFixed(1)}%`],
+        ["Fallback rate", `${(data.fallback_rate * 100).toFixed(1)}%`]
+      ];
+      const container = document.getElementById("metrics");
+      container.replaceChildren();
+      for (const [label, value] of values) {
+        const card = document.createElement("div");
+        card.className = "card";
+        const heading = document.createElement("span");
+        heading.textContent = label;
+        const number = document.createElement("strong");
+        number.textContent = String(value);
+        card.append(heading, number);
+        container.appendChild(card);
+      }
+
+      const providers = document.getElementById("providers");
+      providers.replaceChildren();
+      for (const item of data.provider_breakdown) {
+        const row = document.createElement("tr");
+        [item.provider, item.request_volume, item.error_count, item.token_consumption, item.inr_spend].forEach(value => addCell(row, value));
+        providers.appendChild(row);
+      }
+    }
+
+    function showTraces(items) {
+      const body = document.getElementById("traces");
+      body.replaceChildren();
+      for (const item of items) {
+        const row = document.createElement("tr");
+        [
+          new Date(item.timestamp).toLocaleString(),
+          item.outcome,
+          item.selected_model || item.requested_model,
+          item.selected_provider || (item.cache_status === "HIT" ? "cache" : "—"),
+          item.latency_ms,
+          item.total_tokens == null ? item.embedding_input_tokens : item.total_tokens + (item.embedding_input_tokens || 0),
+          item.cache_status,
+          item.fallback,
+          item.error_code
+        ].forEach(value => addCell(row, value));
+        body.appendChild(row);
+      }
+    }
+
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      const message = document.getElementById("error");
+      message.textContent = "";
+      const params = new URLSearchParams();
+      const start = document.getElementById("start").value;
+      const end = document.getElementById("end").value;
+      if (start) params.set("start", new Date(start).toISOString());
+      if (end) params.set("end", new Date(end).toISOString());
+      const headers = { Authorization: `Bearer ${document.getElementById("api-key").value}` };
+      try {
+        const [metricsResponse, tracesResponse] = await Promise.all([
+          fetch(`/api/observability/metrics?${params}`, { headers }),
+          fetch(`/api/observability/traces?${params}&limit=50`, { headers })
+        ]);
+        if (!metricsResponse.ok || !tracesResponse.ok) throw new Error(`Gateway returned HTTP ${!metricsResponse.ok ? metricsResponse.status : tracesResponse.status}`);
+        const [metrics, traces] = await Promise.all([metricsResponse.json(), tracesResponse.json()]);
+        showMetrics(metrics);
+        showTraces(traces.traces);
+      } catch (error) {
+        message.textContent = error instanceof Error ? error.message : "Could not load observability data";
+      }
+    });
+  </script>
+</body>
+</html>

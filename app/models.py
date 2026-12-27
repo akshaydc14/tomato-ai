@@ -441,3 +441,57 @@ class EvaluationResult(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
+
+
+class RequestTrace(Base):
+    __tablename__ = "request_traces"
+    __table_args__ = (
+        CheckConstraint(
+            "outcome IN ('succeeded', 'failed', 'cancelled')",
+            name="ck_request_traces_outcome",
+        ),
+        CheckConstraint(
+            "cache_status IN ('HIT', 'MISS', 'BYPASS')",
+            name="ck_request_traces_cache_status",
+        ),
+        Index("ix_request_traces_team_created", "team_id", "created_at"),
+        Index("ix_request_traces_created", "created_at"),
+        Index("ix_request_traces_provider_created", "selected_provider", "created_at"),
+        Index("ix_request_traces_status_created", "outcome", "created_at"),
+    )
+
+    request_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    requested_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    routing_policy: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    selected_provider: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    selected_model: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    provider_attempts: Mapped[list[dict[str, str]]] = mapped_column(
+        _JSON_DOCUMENT, nullable=False, default=list
+    )
+    retries: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    fallback: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    fallback_reasons: Mapped[list[str]] = mapped_column(
+        _JSON_DOCUMENT, nullable=False, default=list
+    )
+    circuit_status: Mapped[dict[str, str]] = mapped_column(
+        _JSON_DOCUMENT, nullable=False, default=dict
+    )
+    input_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    embedding_input_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    cost_inr: Mapped[Decimal | None] = mapped_column(Numeric(20, 8), nullable=True)
+    latency_ms: Mapped[Decimal | None] = mapped_column(Numeric(12, 3), nullable=True)
+    cache_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="BYPASS"
+    )
+    guardrail_outcome: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="not_evaluated"
+    )
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)

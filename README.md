@@ -359,6 +359,68 @@ evaluation is enabled until a distributed queue/lease mechanism is introduced.
 Evaluation cases are executed sequentially, consume an RPM slot each, and
 cannot force the provider to return deterministic or correct outputs.
 
+## Observability and trace worker (M7)
+
+Authenticated completions emit metadata-only traces. The request path places
+each trace into a bounded in-process buffer without waiting for Redis or
+PostgreSQL. A background publisher batches trace records into the Upstash
+Redis list named by `GATEWAY_TRACE_QUEUE_NAME`. The independently run
+`app.trace_worker` claims messages into a processing list, persists batches in
+PostgreSQL, then acknowledges them. If the worker stops before acknowledgement,
+the next worker startup returns unacknowledged messages to the pending queue.
+PostgreSQL `request_id` uniqueness and conflict-safe inserts make redelivery
+idempotent.
+
+Trace fields include request/team identifiers, timestamps, requested and
+selected model/provider, routing attempts, retries and fallback details,
+circuit states, provider-reported tokens, embedding tokens and INR cost,
+latency, cache and guardrail outcomes, HTTP status, and a safe error code.
+Raw prompts, completions, PII, and credentials are not included. Usage and
+embedding ledgers are aggregated by request ID by the worker, so repair
+completions and retries are represented without adding database work to the
+inference response path. Missing provider token counts remain missing.
+
+Observability failures are fail-open for inference. Publisher queue overflow
+or exhausted Redis publish retries drop the affected in-memory trace and log
+only request IDs/error types. Once published, traces remain in Redis until the
+worker persists and acknowledges them. The worker retries database/ack failures
+with bounded exponential delay; malformed messages go to the queue's dead
+letter list.
+
+Authenticated APIs:
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/observability/traces` | Team-scoped trace listing with time, provider, outcome, model, cache, and pagination filters |
+| `GET` | `/api/observability/metrics` | Request volume, p50/p95 latency, error/token/cost totals, cache-hit/fallback rates, and provider breakdown |
+| `GET` | `/observability` | Lightweight browser dashboard |
+
+The dashboard prompts for a team API key and uses it only for same-origin API
+requests; it does not save the key in local storage. Migrations are applied
+with the same command as the gateway:
+
+```powershell
+alembic upgrade head
+```
+
+Run the independent worker locally from the repository root with the same
+`.env` containing `DATABASE_URL`, `UPSTASH_REDIS_REST_URL`, and
+`UPSTASH_REDIS_REST_TOKEN`:
+
+```powershell
+python -m app.trace_worker
+```
+
+For Render, create a separate **Background Worker** service using the same
+repository, build command, and environment variables as the gateway; set its
+start command to `python -m app.trace_worker`. Apply migrations through the
+gateway's pre-deploy command (`alembic upgrade head`), not by starting a
+migration from each worker instance. Run one trace worker instance: processing
+recovery is designed for a single consumer, and there is no distributed lease
+or multi-consumer recovery coordination yet. The publisher buffer is volatile
+until a Redis publish succeeds; increasing its size reduces burst drops but
+does not make the pre-publish buffer durable.
+
 ## Tests
 
 Run the offline suite (no provider credentials or external API calls needed):
@@ -398,6 +460,13 @@ Configure these Render environment variables:
 | `GATEWAY_TIMEOUT_SECONDS` | No | Upstream HTTP timeout. |
 | `GATEWAY_EVAL_ENABLED` | No | Set `false` in production unless evaluation endpoints/chaos testing are required. |
 | `GATEWAY_EVAL_RATE_LIMIT_DEADLINE_SECONDS` | No | Per-example bounded async wait for an RPM window; defaults to `300`, maximum `3600`. |
+| `GATEWAY_TRACE_QUEUE_NAME` | No | Upstash Redis list prefix for pending, processing, and dead-letter trace queues. |
+| `GATEWAY_TRACE_BUFFER_SIZE` | No | Maximum in-process trace records waiting for Redis; default `1000`. |
+| `GATEWAY_TRACE_BATCH_SIZE` | No | Publisher/worker batch size; default `100`. |
+| `GATEWAY_TRACE_PUBLISH_RETRIES` | No | Bounded attempts to publish an in-memory batch to Redis; default `3`. |
+| `GATEWAY_TRACE_RETRY_BASE_SECONDS` | No | Initial publisher/worker exponential retry delay; default `0.25`. |
+| `GATEWAY_TRACE_WORKER_POLL_SECONDS` | No | Idle trace worker polling interval; default `1`. |
+| `GATEWAY_TRACE_WORKER_RETRY_MAX_SECONDS` | No | Maximum delay for worker persistence/ack retries; default `30`. |
 | `GATEWAY_MODEL_METADATA_JSON` | No | Optional JSON model catalog override. |
 | `GATEWAY_MAX_RETRIES` | No | Retries per provider, in addition to the first attempt. |
 | `GATEWAY_RETRY_BASE_SECONDS` | No | Exponential backoff base. |

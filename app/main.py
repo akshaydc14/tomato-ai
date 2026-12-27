@@ -51,11 +51,19 @@ from app.routing import (
     StreamRoute,
 )
 from app.models import ApiKey, Team
+from app.observability_api import register_observability_routes
 from app.prompting import TemplateError, render_template, resolve_prompt
 from app.rate_limiting import (
     RateLimitUnavailable,
     RateLimiter,
     UpstashRateLimiter,
+)
+from app.tracing import (
+    RequestTraceContext,
+    TraceCaptureMiddleware,
+    TracePublisher,
+    TraceQueue,
+    UpstashTraceQueue,
 )
 from app.schemas import ChatCompletionRequest, EvalTeamRequest
 from app.usage import (
@@ -110,6 +118,9 @@ def _normalize_upstream_error(body: Any) -> dict[str, Any]:
 
 
 def _request_id(request: Request) -> str:
+    trace = getattr(request.state, "observability_trace", None)
+    if isinstance(trace, RequestTraceContext):
+        return str(trace.request_id)
     supplied = request.headers.get("x-request-id")
     if supplied:
         try:
@@ -404,6 +415,7 @@ def create_app(
     upstream_transport: httpx.AsyncBaseTransport | None = None,
     provider: ProviderAdapter | None = None,
     rate_limiter: RateLimiter | None = None,
+    trace_queue: TraceQueue | None = None,
 ) -> FastAPI:
     app_settings = settings or Settings()
 
@@ -411,6 +423,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         logging.basicConfig(level=app_settings.log_level.upper())
         app.state.settings = app_settings
+        app.state.trace_publisher = None
         engine = create_database_engine(app_settings.database_url)
         app.state.database_engine = engine
         app.state.session_factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -450,6 +463,22 @@ def create_app(
                 app.state.usage_accountant = UsageAccountant(
                     app.state.session_factory, app_settings
                 )
+                if trace_queue is not None or (
+                    app_settings.upstash_redis_rest_url
+                    and app_settings.upstash_redis_rest_token
+                ):
+                    queue = trace_queue or UpstashTraceQueue(
+                        client,
+                        app_settings.upstash_redis_rest_url,
+                        app_settings.upstash_redis_rest_token,
+                        app_settings.gateway_trace_queue_name,
+                    )
+                    app.state.trace_publisher = TracePublisher(queue, app_settings)
+                    await app.state.trace_publisher.start()
+                else:
+                    logger.warning(
+                        "Trace publishing disabled because Upstash Redis is not configured"
+                    )
                 app.state.evaluation_worker = None
                 if app_settings.gateway_eval_enabled:
                     app.state.evaluation_worker = EvaluationWorker(
@@ -467,11 +496,15 @@ def create_app(
                 finally:
                     if app.state.evaluation_worker is not None:
                         await app.state.evaluation_worker.stop()
+                    if app.state.trace_publisher is not None:
+                        await app.state.trace_publisher.stop()
         finally:
             await engine.dispose()
 
     app = FastAPI(title="Tomato AI Gateway", lifespan=lifespan)
+    app.add_middleware(TraceCaptureMiddleware, app_state=app.state)
     register_control_plane_routes(app)
+    register_observability_routes(app)
 
     @app.get("/health")
     async def health() -> dict[str, str]:
@@ -520,6 +553,13 @@ def create_app(
             return auth_result
 
         request_id = _request_id(request)
+        trace: RequestTraceContext | None = getattr(
+            request.state, "observability_trace", None
+        )
+        if trace is not None:
+            trace.bind(auth_result.team_id, completion_request.model)
+            trace.set_routing_policy(auth_result.routing_policy)
+            trace.configure_currency(app_settings.gateway_usd_to_inr)
         try:
             rpm_result = await request.app.state.rate_limiter.consume(
                 auth_result.api_key_id, auth_result.rpm_limit
@@ -555,6 +595,8 @@ def create_app(
             team_id=str(auth_result.team_id),
             routing_policy=auth_result.routing_policy,
         )
+        if trace is not None:
+            trace.set_diagnostics(diagnostics)
         chaos_provider = _chaos_provider(
             request, app_settings, request.app.state.providers
         )
@@ -645,6 +687,8 @@ def create_app(
                 payload.get("response_format")
             )
         except InvalidResponseFormat:
+            if trace is not None:
+                trace.guardrail_outcome = "invalid_response_format"
             return JSONResponse(
                 status_code=400,
                 content=_openai_error(
@@ -656,6 +700,8 @@ def create_app(
             )
 
         if guardrails.contains_blocked_topic(payload, auth_result.blocked_topics):
+            if trace is not None:
+                trace.guardrail_outcome = "blocked_topic"
             guardrail_metrics.blocked_requests += 1
             logger.info(
                 "Request blocked by team topic policy",
@@ -675,6 +721,10 @@ def create_app(
             )
 
         payload, request_redactions = guardrails.redact_payload(payload)
+        if trace is not None:
+            trace.guardrail_outcome = (
+                "redacted" if any(request_redactions.values()) else "passed"
+            )
         _record_redactions(
             guardrail_metrics, request_redactions, request_id, auth_result.team_id
         )
@@ -831,6 +881,8 @@ def create_app(
                     if isinstance(provider_usage, dict)
                     else None
                 )
+                if trace is not None:
+                    trace.add_generation_usage(totals, repair_route.model)
                 final_attempt_index = diagnostics.final_attempt_index
                 repair_final_index = (
                     final_attempt_index - repair_attempt_start
@@ -864,6 +916,8 @@ def create_app(
                 return sanitized, provider_name
 
             guardrail_metrics.validation_failures += 1
+            if trace is not None:
+                trace.guardrail_outcome = "validation_failed"
             logger.info(
                 "Structured output validation failed",
                 extra={
@@ -873,6 +927,8 @@ def create_app(
                 },
             )
             guardrail_metrics.repair_attempts += 1
+            if trace is not None:
+                trace.guardrail_outcome = "validation_repair_attempted"
             logger.info(
                 "Structured output repair started",
                 extra={
@@ -906,6 +962,8 @@ def create_app(
                 return None, None
 
             guardrail_metrics.repair_successes += 1
+            if trace is not None:
+                trace.guardrail_outcome = "validation_repaired"
             logger.info(
                 "Structured output repair succeeded",
                 extra={
@@ -978,6 +1036,10 @@ def create_app(
                             if embedding_input_tokens is not None
                             else None
                         )
+                        if trace is not None:
+                            trace.add_embedding_usage(
+                                embedding_input_tokens, embedding_cost
+                            )
                         embedding_reconciliation_started = True
                         embedding_reservation_created = False
                         await request.app.state.usage_accountant.reconcile_embedding(
@@ -1135,6 +1197,8 @@ def create_app(
                     cached_response: dict[str, Any] | None,
                 ) -> None:
                     nonlocal reservation_created
+                    if trace is not None:
+                        trace.add_generation_usage(totals, stream_route.model)
                     await request.app.state.usage_accountant.reconcile(
                         reservation_id=reservation_id,
                         request_id=UUID(request_id),
@@ -1302,6 +1366,8 @@ def create_app(
                 if isinstance(provider_usage, dict)
                 else None
             )
+            if trace is not None:
+                trace.add_generation_usage(totals, route.model)
             reservation_created = False
             await request.app.state.usage_accountant.reconcile(
                 reservation_id=reservation_id,
